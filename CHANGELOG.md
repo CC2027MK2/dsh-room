@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.1 — 2026-12-06
+
+### Fixed
+
+- **The bridge log could not say why a member stayed quiet.** `next:` printed
+  `reason=-` for every decision not to speak, because `GET /next` puts the reason
+  in `skipped[]` rather than at the top level — so "why did nobody answer?" was
+  exactly the question the log could not answer. It now reports the last skipped
+  reason (`host-takes-open`, `not-addressed`, `self`, `host-takes-open`, `max-hops`,
+  …), which is the field someone reading a 27 MB log at 2 a.m. needs.
+- The poll de-duplication now hashes only `seq | speak | cursor`. The reason is
+  derived from those, so folding it into the signature logged one decision twice
+  (`host-takes-open` immediately followed by a `-` on the follow-up poll).
+- `test-seat-wake.mjs` waited 8 s for a wake-up that `seatTick` throttles to one
+  pass per 5 s, so it passed on an idle machine and failed on a shared CI runner
+  ("a second @ wakes it again"). The wait is 20 s and the negative observation
+  window went from 2.5 s to 6 s — a wake-up that is late is still a wake-up;
+  failing it only measures the runner's load.
+
 ## 0.2.0 — 2026-12-06
 
 ### Added

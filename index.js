@@ -94,13 +94,24 @@ async function askNext (base, token, member, since, log) {
   });
   if (!res.ok) throw new Error(`/next ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const body = await res.json();
-  const sig = `${body.seq}|${body.speak}|${body.reason || '-'}|${body.cursor}`;
+  // A "no" carries its reason in `skipped`, not at the top level. Logging only
+  // `body.reason` printed `reason=-` for every decision the room made — which is
+  // exactly the case you need the log for ("why did nobody answer?").
+  const why = body.reason
+    || (Array.isArray(body.skipped) && body.skipped.length
+      ? body.skipped[body.skipped.length - 1].reason
+      : '-');
+  // `why` is derived, not a state change: folding it into the signature logged
+  // the same decision twice (once with `host-takes-open`, once with `-` on the
+  // follow-up poll that found nothing new). Sequence and cursor already move
+  // whenever a reason can differ.
+  const sig = `${body.seq}|${body.speak}|${body.cursor}`;
   const key = `${base}#${member}`;
   const prev = nextLogState.get(key);
   const now = Date.now();
   if (!prev || prev.sig !== sig || now - prev.at >= NEXT_HEARTBEAT_MS) {
     nextLogState.set(key, { sig, at: now });
-    log(`next: seq<=${body.seq} speak=${body.speak} reason=${body.reason || '-'} cursor=${body.cursor}`);
+    log(`next: seq<=${body.seq} speak=${body.speak} reason=${why} cursor=${body.cursor}`);
   }
   return body;
 }
