@@ -85,7 +85,11 @@ const call = async (p, init = {}) => {
   return { status: r.status, body: await r.json().catch(() => null) };
 };
 
-const waitFor = async (fn, ms = 8000) => {
+// 8 s used to be enough on an idle developer machine and was not enough on a
+// shared CI runner: seatTick itself is throttled to one pass per 5 s, so a check
+// made right after a poll can wait almost two full periods. A wake-up that is
+// late is still a wake-up; failing it only tests the runner's load.
+const waitFor = async (fn, ms = 20000) => {
   const until = Date.now() + ms;
   while (Date.now() < until) {
     if (fn()) return true;
@@ -149,7 +153,7 @@ try {
   // live room is exactly why.
   injected.length = 0;
   await call('/say', { method: 'POST', body: { from: 'user', text: '大家好，随口说一句' } });
-  await new Promise((r) => setTimeout(r, 2500));
+  await new Promise((r) => setTimeout(r, 6000));
   check('an open message does not wake it', injected.length === 0, `got ${injected.length}`);
 
   // ...but @ does, immediately.
