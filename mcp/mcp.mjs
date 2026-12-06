@@ -27,19 +27,95 @@ let TOKEN = process.env.ROOM_TOKEN || file.token || '';
 if (!TOKEN) {
   try { TOKEN = fs.readFileSync(path.join(HERE, 'token'), 'utf8').trim(); } catch {}
 }
-// 本机 agent ↔ hub 的地址：优先环境变量，其次桥写下的 memo（桥会在换网后
-// 重新发现 hub 并更新它），最后才用 loopback。
-const MEMO = path.join(os.homedir(), '.dsh', 'room-bridge', 'hub.json');
+// 本机 agent ↔ hub 的地址。以前这里按「环境变量 → memo → loopback」取第一个
+// 非空值，结果是**信任一个可能已经死掉的字符串**：换网后 config.json 里的
+// LAN IP 和 11-24 留下的 memo 都还在，于是工具永远连一个不存在的地址，而桥
+// 早就自己发现到正确的 hub 了。
+//
+// 现在改成**按顺序探测**：谁的 /health 真的应答（ok:true + members 数组）就用谁，
+// 第一个命中的地址回写 memo，桥下次启动也能直接读到同一处。
+//
+// memo 有两份，因为桥写的位置和这里曾经读的位置不是同一个：
+//   - ~/.dsh/room-bridge/<member>/hub.json   ← 桥（discovery.mjs）写这里，按成员分目录
+//   - ~/.dsh/room-bridge/hub.json            ← 旧版共享根，向后兼容，只读优先但也会被更新
+const LOOPBACK = 'http://127.0.0.1:38410';
+const MEMO_DIR = path.join(os.homedir(), '.dsh', 'room-bridge');
+const MEMO_MEMBER = path.join(MEMO_DIR, SELF, 'hub.json');
+const MEMO_LEGACY = path.join(MEMO_DIR, 'hub.json');
+const PROBE_TIMEOUT_MS = 1000;
 
-function memoBase() {
+const trimUrl = (u) => String(u || '').replace(/\/+$/, '');
+
+function memoUrl(p) {
   try {
-    const memo = JSON.parse(fs.readFileSync(MEMO, 'utf8'));
-    if (memo && typeof memo.url === 'string' && memo.url) return memo.url.replace(/\/+$/, '');
+    const memo = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (memo && typeof memo.url === 'string' && memo.url) return trimUrl(memo.url);
   } catch { /* 没有 memo 就是还没跑过桥 */ }
   return '';
 }
 
-let BASE = (process.env.ROOM_URL || memoBase() || 'http://127.0.0.1:38410').replace(/\/+$/, '');
+function saveMemo(url, seq) {
+  const body = JSON.stringify({ url, seq: Number(seq) || 0, at: new Date().toISOString() });
+  for (const p of [MEMO_MEMBER, MEMO_LEGACY]) {
+    try {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, body);
+    } catch { /* 写不了 memo 只影响下次启动多探一轮 */ }
+  }
+}
+
+/** 探一个地址：只有这个 hub 会回 ok:true + members 数组。 */
+async function probe(url) {
+  const target = trimUrl(url);
+  if (!target) return null;
+  try {
+    const r = await fetch(`${target}/health`, {
+      headers: TOKEN ? { authorization: `Bearer ${TOKEN}` } : {},
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    if (!r.ok) return null;
+    const body = await r.json();
+    if (!body || body.ok !== true || !Array.isArray(body.members)) return null;
+    return { url: target, seq: Number(body.seq) || 0 };
+  } catch { return null; }
+}
+
+/** 候选地址，按可信度排序：显式配置优先，loopback 兜底。 */
+function candidates() {
+  const out = [];
+  const add = (u) => {
+    const t = trimUrl(u);
+    if (t && !out.includes(t)) out.push(t);
+  };
+  add(process.env.ROOM_URL);
+  add(file.url);                    // config.json 里 start.ps1 写的 LAN IP
+  add(memoUrl(MEMO_MEMBER));        // 桥上次发现的（按成员）
+  add(memoUrl(MEMO_LEGACY));        // 旧版共享根
+  add(LOOPBACK);
+  return out;
+}
+
+let BASE = LOOPBACK;
+let resolving = null;
+
+/** 解析一次并缓存；之后 BASE 就是「当前真的应答的那个地址」。 */
+function resolveBase() {
+  if (resolving) return resolving;
+  resolving = (async () => {
+    for (const url of candidates()) {
+      const hit = await probe(url);
+      if (hit) {
+        BASE = hit.url;
+        saveMemo(hit.url, hit.seq);
+        return BASE;
+      }
+    }
+    // 谁都没应答：当成「本机 hub 还没起」，交给下面的 ensureHub 拉起来。
+    BASE = LOOPBACK;
+    return BASE;
+  })();
+  return resolving;
+}
 
 const q = (p, base = BASE) => (TOKEN ? `${base}${p}${p.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}` : `${base}${p}`);
 
@@ -48,18 +124,21 @@ const q = (p, base = BASE) => (TOKEN ? `${base}${p}${p.includes('?') ? '&' : '?'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function alive() {
-  try {
-    const r = await fetch(`${BASE}/health`, { signal: AbortSignal.timeout(1500) });
-    return r.ok;
-  } catch { return false; }
+  return Boolean(await probe(BASE));
 }
 
 let booting = null;
 function ensureHub() {
-  // 只有本机 hub 才由我拉起；远端 hub（手机连 PC）没得拉，也不该拉。
-  if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(BASE)) return Promise.resolve();
   if (!booting) booting = (async () => {
+    // 先按候选清单找一遍：异地 hub（手机连 PC）就在这一步命中，
+    // 也只有这一步能纠正「配置里那个 LAN IP 已经换网」的情况。
+    await resolveBase();
     if (await alive()) return;
+    // 显式配了远端地址却没应答：那是对方机器的问题，不该在本机拉起一个 hub。
+    const explicit = trimUrl(process.env.ROOM_URL);
+    if (explicit && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(explicit)) return;
+    // 谁都没应答：只有本机才由我拉起；远端 hub 没得拉，也不该拉。
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(BASE)) return;
     try {
       const child = spawn(process.execPath, [path.join(HERE, 'server.mjs')], {
         cwd: HERE,
@@ -70,35 +149,33 @@ function ensureHub() {
       });
       child.unref();
     } catch { /* 起不来就让下面的 api 自己报错 */ }
-    for (let i = 0; i < 30; i++) { await sleep(200); if (await alive()) return; }
+    for (let i = 0; i < 40; i++) { await sleep(250); if (await alive()) return; }
   })();
   return booting;
 }
 
 async function api(p, opts = {}) {
   await ensureHub();
+  const send = () => fetch(q(p), {
+    ...opts,
+    headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
+  });
   let r;
   try {
-    r = await fetch(q(p), {
-      ...opts,
-      headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
-    });
+    r = await send();
   } catch (e) {
-    // 换网了：memo 可能已经更新，换一次地址再试。
-    const fresh = memoBase();
-    if (fresh && fresh !== BASE) {
-      BASE = fresh;
+    // 换网/换了 hub：重新探一轮候选地址，命中新地址就换过去重试一次。
+    const before = BASE;
+    resolving = null;                       // 丢掉缓存，下次重新探测
+    booting = null;
+    await resolveBase();
+    if (BASE !== before) {
       try {
-        r = await fetch(q(p), {
-          ...opts,
-          headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
-        });
+        r = await send();
       } catch (e2) {
-        booting = null;
         throw new Error(`连不上 hub（${BASE}）：${e2.message}`);
       }
     } else {
-      booting = null;
       throw new Error(`连不上 hub（${BASE}）：${e.message}`);
     }
   }
@@ -107,8 +184,10 @@ async function api(p, opts = {}) {
   return body;
 }
 
+// kind 只对非 chat 出现在信封里：正常对话的信封保持短，读起来不吵；
+// 一旦是 self-check/system，必须让读的人第一眼看到「这不是对话」。
 const envelope = (m) =>
-  `[[CHATv1 from=${m.from} msg=${m.msg} ts=${m.ts} chain=${m.chain} reply=${m.reply || '-'}]]`;
+  `[[CHATv1 from=${m.from} msg=${m.msg} ts=${m.ts} chain=${m.chain} reply=${m.reply || '-'}${m.kind && m.kind !== 'chat' ? ` kind=${m.kind}` : ''}]]`;
 
 const MIME_BY_EXT = {
   '.png': 'image/png',
@@ -161,6 +240,11 @@ const TOOLS = [
         text: { type: 'string', description: '正文' },
         to: { type: 'array', items: { type: 'string' }, description: '定向：["phone"] / ["user"]，留空=开放' },
         reply: { type: 'string', description: '要回复的消息 msg id' },
+        kind: {
+          type: 'string',
+          enum: ['chat', 'self-check', 'system'],
+          description: 'chat=对话（默认，会唤醒别人）；self-check/system=只留痕，不唤醒任何人',
+        },
       },
       required: ['text'],
     },
@@ -228,14 +312,16 @@ async function call(name, args = {}) {
 
   if (name === 'room_next') {
     const d = await api(`/next?for=${encodeURIComponent(SELF)}&since=${Number(args.since || 0)}`);
-    if (!d.message) return `轮不到我说话（cursor=${d.cursor}，跳过原因：${(d.skipped || []).map((s) => `${s.seq}:${s.reason}`).join(' ') || '无新消息'}）`;
+    const skipped = (d.skipped || []).map((s) => `${s.seq}:${s.reason}`).join(' ');
+    if (!d.message) return `轮不到我说话（cursor=${d.cursor}，跳过原因：${skipped || '无新消息'}）`;
     let claimed = null;
     if (d.needClaim) {
       const c = await api('/claim', { method: 'POST', body: JSON.stringify({ seq: d.message.seq, member: SELF }) });
       if (!c.won) return `话题被 ${c.owner} 先接了（${d.message.msg}），不用回。cursor=${d.cursor}`;
       claimed = true;
     }
-    return `${d.envelope}\n${d.message.text}${filesOf(d.message)}\n\n--- 判定：${d.reason}${claimed ? '，已举手' : ''}；要接话就 room_say({text, reply:"${d.message.msg}"})，cursor=${d.cursor}`;
+    const trace = skipped ? `\n--- 跳过的：${skipped}` : '';
+    return `${d.envelope}\n${d.message.text}${filesOf(d.message)}\n\n--- 判定：${d.reason}${claimed ? '，已举手' : ''}；要接话就 room_say({text, reply:"${d.message.msg}"})，cursor=${d.cursor}${trace}`;
   }
 
   if (name === 'room_say') {
@@ -245,6 +331,10 @@ async function call(name, args = {}) {
       to: Array.isArray(args.to) ? args.to : args.to ? [args.to] : [],
     };
     if (args.reply) body.reply = args.reply;
+    // kind=chat 是对话（默认，谁都能被叫醒）；其余三种只是留痕，hub 不会
+    // 唤醒任何人。脚本自检、心跳这类东西必须显式标 self-check，否则它会
+    // 以普通对话的身份出现在别人的注入队列里。
+    if (args.kind) body.kind = String(args.kind);
     const d = await api('/say', { method: 'POST', body: JSON.stringify(body) });
     return `${d.envelope}\n已写入房间。`;
   }
@@ -274,10 +364,61 @@ async function call(name, args = {}) {
 }
 
 /* ---------- JSON-RPC over stdio ---------- */
+// Exit bookkeeping. Four things went wrong here before, all on Windows:
+//   1. exiting straight from rl.on("close") killed `tools/call` replies that
+//      were still awaiting fetch — the client saw no answer at all;
+//   2. exiting as soon as they resolved truncated stdout that had not been
+//      flushed to the pipe yet — `room_read` came back one line short;
+//   3. waiting for a process.stdout.write callback did not help: exiting after
+//      the callback still tripped "Assertion failed: !(handle->flags &
+//      UV_HANDLE_CLOSING)" in libuv, because a pipe write on Windows keeps an
+//      async handle open;
+//   4. so replies are written synchronously now (fs.writeSync to fd 1, which is
+//      what process.stdout wraps). Nothing is buffered in user land, so there is
+//      nothing left to flush and the process can leave the moment the last
+//      reply is written.
+let inflight = 0;
+let stdinClosed = false;
+let exiting = false;
 
 function send(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  const line = JSON.stringify(obj) + "\n";
+  try {
+    fs.writeSync(1, line);
+  } catch {
+    // stdout closed under us (client died). Nothing useful left to do.
+    process.exit(0);
+  }
+  maybeExit();
 }
+
+function maybeExit() {
+  if (exiting || !stdinClosed || inflight > 0) return;
+  exiting = true;
+  // 不能直接 process.exit(0)：这条路在 Windows 上会撞 libuv 的
+  // "Assertion failed: !(handle->flags & UV_HANDLE_CLOSING)"（src\win\async.c:76）
+  // 并以 0xC0000409 崩掉。原因是 ensureHub()/api() 里的 fetch 让 undici 开了
+  // 若干 async handle，process.exit() 在它们身上 uv_close 时顺序不对。
+  // 正确做法是把 stdin 摘掉，让事件循环自己 drain：handle 按正常顺序关闭，
+  // 进程以 0 退出。unref 的兜底定时器只在「还有别的东西吊着循环」时生效。
+  process.stdin.pause();
+  process.stdin.unref?.();
+  const h = setTimeout(() => process.exit(0), 2000);
+  h.unref?.();
+}
+
+// A wedged request (hub hung, upload stalled) must not keep the process alive
+// forever. unref'd, so it never holds the loop open by itself.
+const WATCHDOG_MS = 10_000;
+const armWatchdog = () => {
+  const t = setTimeout(() => {
+    try {
+      process.stderr.write("[room] watchdog: " + inflight + " open call(s), exiting\n");
+    } catch { /* stderr may be gone too */ }
+    process.exit(1);
+  }, WATCHDOG_MS);
+  if (typeof t.unref === "function") t.unref();
+};
 
 const rl = readline.createInterface({ input: process.stdin });
 
@@ -291,6 +432,7 @@ rl.on('line', async (line) => {
   const reply = (result) => send({ jsonrpc: '2.0', id, result });
   const fail = (code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 
+  if (method === 'tools/call') inflight += 1;
   try {
     if (method === 'initialize') {
       return reply({
@@ -309,7 +451,16 @@ rl.on('line', async (line) => {
     return fail(-32601, `method not found: ${method}`);
   } catch (e) {
     return reply({ content: [{ type: 'text', text: '错误: ' + e.message }], isError: true });
+  } finally {
+    if (method === 'tools/call') {
+      inflight -= 1;
+      maybeExit();
+    }
   }
 });
 
-rl.on('close', () => process.exit(0));
+rl.on('close', () => {
+  stdinClosed = true;
+  if (inflight > 0) armWatchdog();
+  maybeExit();
+});

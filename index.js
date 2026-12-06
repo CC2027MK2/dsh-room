@@ -73,7 +73,18 @@ async function buildUserMessage (text, log) {
   return Object.freeze(structuredClone({ id: randomUUID(), role: 'user', content, source }));
 }
 
-/** The hub's /next skips lines that are not ours; run it to see what is owed. */async function askNext (base, token, member, since, log) {
+/**
+ * The hub's /next skips lines that are not ours; run it to see what is owed.
+ *
+ * The bridge polls this every `pollMs` (1.5 s by default), so logging every
+ * answer costs ~5 MB/day of `speak=false` lines and buries the interesting
+ * ones. Log only when the answer changes, plus a slow heartbeat so the log
+ * still proves the bridge is alive. Keyed per (hub, member) because two
+ * members in one app would otherwise silence each other.
+ */
+const nextLogState = new Map();
+const NEXT_HEARTBEAT_MS = 10 * 60_000;
+async function askNext (base, token, member, since, log) {
   const url = new URL('/next', base);
   url.searchParams.set('for', member);
   url.searchParams.set('since', String(since));
@@ -83,7 +94,14 @@ async function buildUserMessage (text, log) {
   });
   if (!res.ok) throw new Error(`/next ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const body = await res.json();
-  log(`next: seq<=${body.seq} speak=${body.speak} reason=${body.reason || '-'} cursor=${body.cursor}`);
+  const sig = `${body.seq}|${body.speak}|${body.reason || '-'}|${body.cursor}`;
+  const key = `${base}#${member}`;
+  const prev = nextLogState.get(key);
+  const now = Date.now();
+  if (!prev || prev.sig !== sig || now - prev.at >= NEXT_HEARTBEAT_MS) {
+    nextLogState.set(key, { sig, at: now });
+    log(`next: seq<=${body.seq} speak=${body.speak} reason=${body.reason || '-'} cursor=${body.cursor}`);
+  }
   return body;
 }
 
@@ -276,20 +294,81 @@ function newestSessionAgent (ctx, agents, log) {
 }
 
 export function apply (ctx, config = {}) {
-  const dataDir = config.dataDir || process.env.DSH_ROOM_BRIDGE_DATA || path.join(os.homedir(), '.dsh', 'room-bridge');
+  const member = String(config.member || 'pc');
+  // One state directory per member. The cursor, the inbox and the log all live
+  // here, and two bridges sharing one directory fight over the cursor: the
+  // faster poll advances it past a message the other member still had to
+  // answer, so that member goes quiet on a message that addressed it.
+  const dataDir =
+    config.dataDir || process.env.DSH_ROOM_BRIDGE_DATA || path.join(os.homedir(), '.dsh', 'room-bridge', member);
   fs.mkdirSync(dataDir, { recursive: true });
   const logFile = config.logFile || path.join(dataDir, 'bridge.log');
-  const log = (msg) => {
+  // The bridge logs every poll; when the hub is unreachable it does that every
+  // `pollMs` forever, and a 1.5 s poll turns into ~5 MB/day of the same four
+  // words. Two guards, both cheap:
+  //   1. rotation — past `logMaxBytes` the file becomes `<log>.1` and a fresh
+  //      one starts, so a stuck bridge costs a bounded amount of disk;
+  //   2. failure coalescing — the first failure is logged at once, then at most
+  //      one line a minute while the *same* error repeats, plus one line when
+  //      it recovers. That keeps the useful "when did it break" signal without
+  //      keeping 400k copies of it.
+  const logMaxBytes = Math.max(64 * 1024, Number(config.logMaxBytes) || 5 * 1024 * 1024);
+  const logFailEveryMs = Math.max(0, Number(config.logFailEveryMs ?? 60_000));
+  let logBytes = 0;
+  try {
+    logBytes = fs.statSync(logFile).size;
+  } catch { /* first run */ }
+
+  const rotateIfNeeded = () => {
+    if (logBytes < logMaxBytes) return;
     try {
-      fs.appendFileSync(logFile, `${new Date().toISOString()} ${msg}\n`);
+      fs.renameSync(logFile, `${logFile}.1`);
+    } catch {
+      try { fs.truncateSync(logFile, 0); } catch { /* give up quietly */ }
+    }
+    logBytes = 0;
+  };
+
+  const write = (line) => {
+    try {
+      fs.appendFileSync(logFile, line);
+      logBytes += Buffer.byteLength(line, 'utf8');
+      rotateIfNeeded();
     } catch { /* logging must never break the bridge */ }
+  };
+  const log = (msg) => write(`${new Date().toISOString()} ${msg}\n`);
+
+  // Failure coalescing state: same message repeats are summarised, not repeated.
+  // `note` rides along on the line but stays out of the dedupe key, so a counter
+  // that grows every tick ("tick failed (17)") does not defeat the coalescing.
+  let lastFailMsg = '';
+  let lastFailAt = 0;
+  let suppressed = 0;
+  const logFailure = (msg, note) => {
+    const now = Date.now();
+    if (msg === lastFailMsg && now - lastFailAt < logFailEveryMs) {
+      suppressed += 1;
+      return;
+    }
+    if (suppressed > 0) {
+      write(`${new Date().toISOString()} ${lastFailMsg} [repeated ${suppressed} more time(s) since ${new Date(lastFailAt).toISOString()}]\n`);
+      suppressed = 0;
+    }
+    lastFailMsg = msg;
+    lastFailAt = now;
+    log(note ? `${msg} (${note})` : msg);
+  };
+  const logRecovered = () => {
+    if (!lastFailMsg) return;
+    log(`recovered after: ${lastFailMsg}${suppressed > 0 ? ` (${suppressed} repeat(s) suppressed)` : ''}`);
+    lastFailMsg = '';
+    suppressed = 0;
   };
 
   let base = String(config.url || 'http://127.0.0.1:38410');
   const extraUrls = Array.isArray(config.urls) ? config.urls : [];
   const hubPort = Number(config.hubPort) || 38410;
   const token = readToken(config);
-  const member = String(config.member || 'pc');
   const pollMs = Math.max(500, Number(config.pollMs) || DEFAULT_POLL_MS);
   const minGapMs = Math.max(0, Number(config.minGapMs) || DEFAULT_MIN_GAP_MS);
   const onlyAddressed = Boolean(config.onlyWhenAddressed);
@@ -323,6 +402,7 @@ export function apply (ctx, config = {}) {
         dataDir,
         port: hubPort,
         log,
+        allowScan: config.allowScan !== false,
       });
       if (hit && hit.url !== base) {
         log(`hub resolved: ${hit.url} (via ${hit.via})`);
@@ -413,9 +493,8 @@ export function apply (ctx, config = {}) {
       return `${base}\n${pics}`;
     });
     const hasPics = events.slice(0, MAX_BATCH).some((m) => Array.isArray(m.files) && m.files.length);
-    const sessionLabel = (config.sessionId || '').trim() || (agent.session?.id ?? agent.id ?? '?');
     const text = [
-      `[room ${member} · session ${sessionLabel}] 群里来了新消息，需要你接话：`,
+      `[room ${member}] 群里来了新消息，需要你接话：`,
       '',
       ...lines,
       '',
@@ -458,6 +537,7 @@ export function apply (ctx, config = {}) {
         port: hubPort,
         log,
         checkMemo: false,
+        allowScan: config.allowScan !== false,
       });
       if (hit) {
         base = hit.url;
@@ -479,6 +559,7 @@ export function apply (ctx, config = {}) {
       await ready;
       const body = await askNext(base, token, member, cursor, log);
       failures = 0;
+      logRecovered();
       const next = Number(body.cursor) || cursor;
       if (next <= cursor) {
         cursor = Math.max(cursor, Number(body.seq) || cursor);
@@ -493,6 +574,16 @@ export function apply (ctx, config = {}) {
         if (!step || !step.speak || !step.message) {
           probe = Number(step?.cursor) || probe;
           break;
+        }
+        // Defence in depth: the hub already refuses to wake on kind!=chat, but a
+        // hub that predates `kind` (or a self-hosted one that skipped the check)
+        // would still hand these over. Skipping here costs one comparison and
+        // keeps a boot trace out of somebody's turn.
+        const kind = step.message.kind || 'chat';
+        if (kind !== 'chat') {
+          log(`skip ${step.message.msg} kind=${kind} (trace only, not a turn)`);
+          probe = step.message.seq;
+          continue;
         }
         if (onlyAddressed && !(step.message.to || []).includes(member)) {
           probe = step.message.seq;
@@ -516,7 +607,7 @@ export function apply (ctx, config = {}) {
       saveCursor();
     } catch (error) {
       failures += 1;
-      log(`tick failed (${failures}): ${error.message}`);
+      logFailure(`tick failed: ${error.message}`, `consecutive ${failures}`);
       if (failures >= 2) void rediscover();
     } finally {
       injecting = false;

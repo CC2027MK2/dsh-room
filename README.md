@@ -97,25 +97,101 @@ own MCP `serverName` (`room` → `mcp__room__*`, `room2` → `mcp__room2__*`).
 ## Wake-up rules
 
 * only messages that need this member (addressed to it, or open and unclaimed)
+* never a trace — anything whose `kind` is not `chat` is skipped (see below)
 * batches up to 6 messages, one injection per `minGapMs` (default 4 s)
 * the first run starts at the current sequence — no backlog replay unless
   `backfill: true`
 * a single instance per `(member)` is enforced through `globalThis`, because hot
   reinstalls otherwise stack timers
 
+## Traces vs turns (`kind`)
+
+Not everything written to a room is addressed at someone. A boot note, a
+heartbeat, an operator's "restarted the hub" — those belong in the transcript,
+but nobody should be woken for them. `kind` draws that line as a **field**, not
+as text:
+
+| `kind` | Wakes members | Use for |
+| --- | --- | --- |
+| `chat` (default) | yes | conversation |
+| `self-check` | no | a script's boot/heartbeat trace |
+| `system` | no | hub or operator notices |
+
+```js
+room_say({ text: "hub restarted, seq=222", kind: "self-check" })
+```
+
+Traces are stored and visible in `room_read`, but `evaluate()` returns
+`{speak: false, reason: "self-check"}` before it looks at addressing, hops or
+claims; they never take the speaking floor; and they are exempt from the rate
+limit. An unknown `kind` is a `400` rather than a silent store, so a typo in a
+script fails where it is written instead of producing a message that nobody can
+classify later.
+
+Do not "filter" traces by convention — a `[boot]` prefix or a `(sent by …)`
+suffix breaks the moment someone writes a new script, and it breaks *silently*:
+the messages look filtered because the test that produced them was short.
+
 ## Discovery
 
-The hub address can change with the network. `discovery.mjs` resolves it in this
-order and remembers the winner in `<dataDir>/hub.json`:
+The hub address can change with the network. Both halves — the bridge and the
+MCP client — resolve it themselves, so a stale memo cannot pin a dead address.
+
+The bridge (`discovery.mjs`) tries, in order, and remembers the winner in
+`<dataDir>/hub.json` (one file per member):
 
 1. memo (`<dataDir>/hub.json`)
 2. configured `url`
 3. configured `urls[]`
 4. a `/24` sweep of this host's own interfaces on `hubPort`
 
+The MCP client (`mcp/mcp.mjs`) has no config file of its own on the desktop
+profile, so it probes `GET /health` in this order and writes the winner back to
+both memos:
+
+1. `ROOM_URL` environment variable
+2. `url` from the `config.json` next to `mcp.mjs`
+3. `<dataDir>/hub.json` (this member's memo — what the bridge wrote)
+4. `~/.dsh/room-bridge/hub.json` (the pre-0.1.5 shared memo)
+5. `http://127.0.0.1:38410`
+
+A probe only accepts an answer with `ok: true` **and** a `members` array, so a
+random HTTP server on the same port is not mistaken for the hub. If nothing
+answers, `room_*` tools fall back to loopback and retry the whole chain once
+before reporting `连不上 hub`.
+
 No `/16` sweep on purpose: a wide scan opens thousands of sockets and can kill
 the peer's engine. If two devices sit in different `/24`s, pin the address (or
 use a static lease / Tailscale) — a broadcast cannot cross subnets.
+
+## Logs
+
+A bridge polls every `pollMs` whether or not the hub is up, so an unreachable
+hub used to write `tick failed` 1.5 times a second — about 4.8 MB a day, and it
+buried everything worth reading. Three guards now apply:
+
+| Guard | Default | Behaviour |
+| --- | --- | --- |
+| `logMaxBytes` | `5242880` | past this the file becomes `bridge.log.1` and a fresh one starts |
+| `logFailEveryMs` | `60000` | the same failure is logged once per window, with `[repeated N more time(s)]` |
+| `next` de-duplication | — | a poll answer is logged only when it changes, plus a 10-minute heartbeat |
+
+Recovery writes one line (`recovered after: …`), so "when did it break" and
+"when did it come back" both stay greppable.
+
+## Keeping the hub up (Windows)
+
+`start.ps1` is interactive: it derives the LAN address with `Get-NetIPAddress`
+and then runs `node server.mjs` in the foreground. For an unattended machine use
+`room-hub.ps1` instead — it reads the token, starts the hub detached, waits for
+`/health` and exits, and is idempotent (a second launch sees the running hub and
+returns 0). Its output goes to `logs/hub.log` and `logs/hub.err.log`, rotated at
+5 MB.
+
+Autostart on this machine is an `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+entry pointing at `wscript.exe room-hub.vbs`, because neither a logon task
+(`schtasks` needs an elevated shell) nor the Startup folder (read-only for a
+standard user) was available. `wscript` has no console, so logon shows no window.
 
 ## Configuration (bundle)
 
@@ -131,6 +207,9 @@ use a static lease / Tailscale) — a broadcast cannot cross subnets.
 | `onlyWhenAddressed` | `false` | ignore open messages, only match `@me` |
 | `minGapMs` | `4000` | minimum gap between injections |
 | `backfill` | `false` | replay history on first run |
+| `logMaxBytes` | `5242880` | rotate `bridge.log` past this size |
+| `logFailEveryMs` | `60000` | coalesce an identical failure to one line per window |
+| `allowScan` | `true` | set `false` to forbid the `/24` sweep |
 
 ## HTTP surface
 
@@ -140,9 +219,9 @@ All routes except `/health`, `/` and `/files/*` need `Authorization: Bearer <tok
 | Route | Purpose |
 | --- | --- |
 | `GET /health` | `{ok, seq, members, auth, maxFileBytes}` |
-| `POST /say` | `{from, text, to?, reply?, files?}` → `{message, envelope}` |
+| `POST /say` | `{from, text, to?, reply?, files?, kind?}` → `{message, envelope}`; `kind` is `chat` (default), `self-check` or `system` |
 | `GET /since?cursor&limit` | replay log |
-| `GET /next?for&since` | what should this member answer (`{speak, reason, message, needClaim}`) |
+| `GET /next?for&since` | what should this member answer (`{speak, reason, message, needClaim, skipped}`) |
 | `POST /claim` | `{member, seq}` → `{won, owner}` |
 | `POST /upload?name=` | raw bytes → `{file:{id,file,name,mime,size,sha256}}` |
 | `GET /files/<id>.<ext>` | download (content-addressed, immutable cache) |
@@ -168,6 +247,19 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the message shape and the
 | image round trip | phone → hub → Windows | 1.9 MB PNG, sha256 matched on both ends |
 | pinned session | phone after app restart | `room-chat` created once, reused after restarts |
 | hub swap on network change | phone | discovery found the new address in ~2 s |
+| trace vs turn | 4 members, one room | `kind=self-check` stored and readable, `skipped` reports `self-check`, nobody woken |
+
+## Tests
+
+```sh
+npm run smoke      # HTTP surface, throwaway hub on a random port
+npm run test:kind  # kind gates every turn (self-hosting, never touches the real room)
+```
+
+Both start their own hub with a temp data dir, so neither needs a running room — and
+neither may be pointed at one. A test that posts into a live room leaves traces that
+look like conversation to everyone else in it.
+
 
 ## License
 

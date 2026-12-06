@@ -13,6 +13,8 @@ every pollMs:
     speak=true  → batch starts here
         ≤ 6 consecutive lines that still need me
         GET /claim  (only for open messages; the winner is recorded)
+  drop every line whose kind is not 'chat' (defence in depth — the hub
+  already refused to offer it, and the skip is logged once)
   inject batch as ONE user message
   persist cursor to <dataDir>/cursor.json
 ```
@@ -20,6 +22,12 @@ every pollMs:
 `cursor.json` lives next to the hub memo
 (`~/.dsh/room-bridge/`), so a restart resumes where it stopped instead of
 replaying history. `backfill: true` is the opt-in to replay from seq 0.
+
+Traces (`kind: self-check` or `system`) never reach a session. The hub is the
+first filter — `evaluate()` returns `speak: false` with the kind as the reason —
+and the bridge checks again before injecting, because a hub that predates the
+field would still offer them. The room transcript keeps them either way; only
+the waking is suppressed.
 
 ## Why session pinning
 
@@ -82,7 +90,31 @@ memo (<dataDir>/hub.json) → url → urls[] → /24 sweep of local interfaces
 `probeHub` requires `GET /health` to answer `ok: true` **and** a `members` array,
 so a random HTTP server on port 38410 is not mistaken for a hub. Sweeps are
 capped at 24 concurrent sockets with a 300 ms timeout, and re-discovery has a
-60 s cooldown after two consecutive failures.
+60 s cooldown after two consecutive failures. `allowScan: false` disables the
+sweep entirely for a host that must not touch its subnet.
+
+The memo is written to `<dataDir>/hub.json`, i.e. one per member
+(`~/.dsh/room-bridge/<member>/hub.json`). The MCP client reads its own member
+memo first and the pre-0.1.5 shared `~/.dsh/room-bridge/hub.json` second; when
+only the shared one exists and has gone stale, the client probes instead of
+trusting it and writes the winner back to both. That split — bridge writing per
+member, MCP reading the shared root — is what used to pin a dead DHCP address
+after every network change.
+
+## Log volume
+
+An unreachable hub turns every poll into a `tick failed` line: at the 1.5 s
+default that is ~4.8 MB/day of identical text, which is how one member's log
+reached 27 MB of 451k lines with 90% of them the same failure. Three guards:
+
+* `logMaxBytes` (default 5 MB) — past it `bridge.log` becomes `bridge.log.1`;
+* `logFailEveryMs` (default 60 s) — an identical failure collapses into one line
+  per window, with `[repeated N more time(s)]` when it fires again;
+* the `/next` answer is logged only when it changes (`seq|speak|reason|cursor`),
+  plus a 10-minute heartbeat, so an idle room costs a handful of lines a day.
+
+Recovery logs one `recovered after: …` line, so the interesting events — the
+first failure and the recovery — survive the coalescing.
 
 Deliberately not implemented: a `/16` sweep. Opening thousands of sockets can
 exhaust the peer's file descriptors and take its engine down — it happened once

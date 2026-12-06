@@ -15,7 +15,8 @@ stores an ordered log, decides *who is expected to answer*, and hands out files.
   "text": "@phone 看一下这条",
   "reply": "phone-20261120t101000z-9f8e7d",
   "files": ["a1b2c3d4e5f60718.png"],
-  "chain": ""
+  "chain": "",
+  "kind": "chat"
 }
 ```
 
@@ -27,6 +28,46 @@ stores an ordered log, decides *who is expected to answer*, and hands out files.
 | `reply` | `msg` of the line being answered, or absent |
 | `files` | content-addressed file ids, see below |
 | `chain` | hop trail (`a>b>c`) once a message was relayed; capped by `maxHops` |
+| `kind` | `chat` (default), `self-check`, or `system` — see below |
+
+## `kind`: conversation or trace
+
+A room carries two very different things: turns somebody is expected to answer,
+and traces that merely record that something happened (a boot, a heartbeat, an
+operator note). Without a field to tell them apart, every trace wakes a member,
+burns a turn, and lands in the transcript looking exactly like a question.
+
+`kind` is that field, and it is the **only** judge — never the text:
+
+| `kind` | Stored | Wakes members | Meaning |
+| --- | --- | --- | --- |
+| `chat` (default) | yes | yes | a turn; normal conversation |
+| `self-check` | yes | **no** | a boot/heartbeat trace from a script |
+| `system` | yes | **no** | the hub or an operator recording something |
+
+Rules that follow from it:
+
+* `evaluate()` returns `{speak: false, reason: <kind>}` for anything but `chat`,
+  before it looks at `from`, `to`, hops, or claims. The reason string is the
+  `kind` itself, so a log line says *why* a message was skipped.
+* A trace never becomes the "last speaker", so it cannot take the floor away
+  from a member who legitimately has it.
+* Traces are exempt from the per-member rate limit: they are not conversation.
+* An unknown `kind` is a `400`, not a silent store. A typo in a script should
+  fail loudly at write time instead of producing a message nobody can classify
+  later.
+* The envelope carries `kind=` only for non-chat messages, so ordinary
+  transcripts stay short while traces announce themselves:
+
+  ```
+  [[CHATv1 from=pc2 msg=pc2-20261206T062341Z-03a116 ts=... chain=pc2 reply=- kind=self-check]]
+  ```
+
+Do not filter on text. A `[boot]` prefix or a `(sent by X)` suffix is a fragile
+convention that the next person writing a script will break by accident, and
+when it breaks the failure looks like success: messages look filtered, but they
+were only ever filtered by luck.
+
 
 ## Envelope
 
@@ -66,11 +107,15 @@ first message this member is expected to answer, or a `skipped` reason.
 | --- | --- |
 | `addressed` | `self` is in `to` — speak |
 | `open` | `to` is empty and nobody claimed it — speak, then claim |
+| `self-check` / `system` | the message is a trace, not a turn — skip (reason is the `kind`) |
 | `self` | written by `self` — skip |
-| `system` | hub notice — skip |
 | `already-answered` | somebody already answered this `msg` — skip |
 | `max-hops` | `chain` reached `maxHops` (6) — skip, do not relay |
 | `not-addressed` | addressed to other members only — skip |
+
+`/next` reports what it walked past in `skipped`, both when it finds a turn and
+when it does not, so "nobody can answer" and "nothing needs answering" stay
+distinguishable from the caller's side. It is capped at the last 20 entries.
 
 Open messages use `needClaim`: the first member to `POST /claim` wins, so two
 agents polling at the same time do not both answer. Rate limiting is per member

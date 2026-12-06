@@ -64,9 +64,13 @@ function hopsOf(chain) {
   return String(chain || '').split('/').filter(Boolean).length;
 }
 
+// 只有 kind=chat 参与「谁刚说完」。self-check / system 是留痕不是对话，
+// 它既不该唤醒人，也不该把 lastSpeaker 顶掉。
+const isChat = (m) => !m.kind || m.kind === 'chat';
+
 function lastSpeaker() {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].kind === 'system') continue;
+    if (!isChat(messages[i])) continue;
     return messages[i].from;
   }
   return null;
@@ -87,12 +91,27 @@ function touchRate(from) {
 
 /* ---------- 写消息 ---------- */
 
+// `kind` says whether a message is part of the conversation or just a trace.
+//   chat       (default) — a turn somebody can be woken up to answer
+//   self-check — a boot/heartbeat trace from a script; keep it, never wake on it
+//   system     — the hub or an operator recording something
+// Anything else is rejected rather than silently stored, so a typo in a script
+// shows up as a 400 instead of as a message nobody can classify later.
+const KINDS = new Set(['chat', 'self-check', 'system']);
+
+function normalizeKind(kind) {
+  const k = String(kind || 'chat').trim().toLowerCase();
+  if (!KINDS.has(k)) throw new HttpError(400, `unknown kind: ${kind} (use chat|self-check|system)`);
+  return k;
+}
+
 function append({ from, text, to = [], reply = null, kind = 'chat', files = [] }) {
   if (!memberSet.has(from)) throw new HttpError(400, `unknown member: ${from}`);
+  kind = normalizeKind(kind);
   const hasFiles = Array.isArray(files) && files.length > 0;
   if (typeof text !== 'string' || (!text.trim() && !hasFiles)) throw new HttpError(400, 'text required');
-  // 限流只管 agent，不限制人
-  if (kind !== 'system' && from !== 'user' && !rateOk(from)) {
+  // 限流只管 agent 的对话，不限制人和系统留痕
+  if (kind === 'chat' && from !== 'user' && !rateOk(from)) {
     throw new HttpError(429, `rate limit ${CFG.maxPerMinute}/min for ${from}`);
   }
 
@@ -148,8 +167,12 @@ function append({ from, text, to = [], reply = null, kind = 'chat', files = [] }
 
 function evaluate(m, self) {
   if (!memberSet.has(self)) return { speak: false, reason: 'unknown-member' };
+  // 不是对话就不是「该谁回」的问题。system / self-check 一律不唤醒，
+  // 判据是结构化字段 kind，不是正文文案——文案会被下一个写脚本的人改掉。
+  // 这条排在 self 之前：自己的留痕消息，原因该说「这是留痕」而不是「是你
+  // 自己说的」，否则日志里两种完全不同的情况长得一样。
+  if (!isChat(m)) return { speak: false, reason: m.kind || 'system' };
   if (m.from === self) return { speak: false, reason: 'self' };
-  if (m.kind === 'system') return { speak: false, reason: 'system' };
   // 我已经回过这条了（防止同一条被反复唤醒）
   if (messages.some((x) => x.reply === m.msg && x.from === self)) {
     return { speak: false, reason: 'already-answered' };
@@ -271,8 +294,11 @@ function resolveFiles(list) {
   return out;
 }
 
+// kind 只在不是 chat 时出现在信封里：正常对话的信封保持短；一旦是
+// self-check/system，读的人第一眼就该看到「这不是对话，不用回」。
 function envelope(m) {
-  return `[[CHATv1 from=${m.from} msg=${m.msg} ts=${m.ts} chain=${m.chain} reply=${m.reply || '-'}]]`;
+  const kind = m.kind && m.kind !== 'chat' ? ` kind=${m.kind}` : '';
+  return `[[CHATv1 from=${m.from} msg=${m.msg} ts=${m.ts} chain=${m.chain} reply=${m.reply || '-'}${kind}]]`;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -362,6 +388,9 @@ const server = http.createServer(async (req, res) => {
           speak: true,
           reason: v.reason,
           needClaim: v.claim,
+          // 一路跳过了什么也要交代：只回「轮到你」而不说「为什么轮到的是
+          // 这条、前面那些为什么不要」，调用方就只能猜。
+          skipped: skipped.slice(-20),
         });
       }
       return json(res, 200, {

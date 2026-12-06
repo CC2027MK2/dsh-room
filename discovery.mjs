@@ -120,6 +120,10 @@ export async function resolveHub ({
   port = DEFAULT_PORT,
   log = () => {},
   checkMemo = true,
+  // A /24 sweep is 254 short-lived sockets. Set false on a host that must not
+  // touch its subnet (and in tests, where finding a real hub on the LAN would
+  // make the run depend on whatever happens to be running there).
+  allowScan = true,
 } = {}) {
   const tried = new Set();
 
@@ -153,6 +157,11 @@ export async function resolveHub ({
       if (dataDir) writeMemo(dataDir, hit);
       return hit;
     }
+  }
+
+  if (!allowScan) {
+    log('discovery: no hub answered (scan disabled)');
+    return null;
   }
 
   const scanned = await discoverHub({ token, port, log });
