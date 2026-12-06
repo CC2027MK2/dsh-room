@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.6 — 2026-12-06
+
+### Fixed
+
+- **`test-kind.mjs` crashed on Windows after a passing run** with
+  `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c,
+  line 76` and exit code `-1073740791`, even though every assertion passed. It
+  called `process.exit()` while fetch keep-alive sockets were still closing. It
+  now sets `process.exitCode` and lets the loop drain, the way `smoke.mjs`
+  already did.
+- **`test-kind.mjs` was order-dependent.** "A trace does not become the last
+  speaker" compared a whole-room read (`since=0`) against a last-message-only
+  read (`since=trace.seq-1`) — two different questions — so it passed or failed
+  on whatever history the data dir happened to hold. Both reads now use the same
+  window.
+- **The leak assertion counted absolute lines.** It required `room.jsonl` to hold
+  exactly three lines, which is false the moment the data dir is reused. It now
+  compares against the line count read before the run.
+
+### Added
+
+- `ROOM_TEST_PORT` and `ROOM_TEST_DATA` for both tests. The first sets the
+  throwaway hub's port and **refuses 38410** (the live hub) with a non-zero exit;
+  the second sets a parent directory, and each run creates a fresh `run-XXXXXX`
+  subdirectory inside it. A commented header in each file states where test
+  traffic goes and why it may never reach a live room.
+
 ## 0.1.5 — 2026-12-06
 
 ### Added

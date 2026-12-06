@@ -260,6 +260,19 @@ Both start their own hub with a temp data dir, so neither needs a running room â
 neither may be pointed at one. A test that posts into a live room leaves traces that
 look like conversation to everyone else in it.
 
+Where the test traffic goes: into a hub the test spawned itself, on a free loopback
+port, writing to a temp directory that is deleted on exit. Two knobs exist for CI and
+debugging, and both refuse the live hub's port:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ROOM_TEST_PORT` | `0` (a free port) | Port for the throwaway hub. `38410` is rejected with a non-zero exit. |
+| `ROOM_TEST_DATA` | a fresh temp dir | Parent directory for the throwaway data. Each run creates a `run-XXXXXX` subdirectory inside it and leaves it behind for inspection. |
+
+`ROOM_TEST_DATA` is a parent, not a data dir: the assertions describe a room that
+starts empty (first `seq` is 1), so reusing one directory across runs would make the
+test fail for a reason that has nothing to do with the code.
+
 
 ## License
 

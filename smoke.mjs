@@ -1,5 +1,20 @@
 // Smoke test: starts a throwaway hub on a random port with a temp data dir,
 // then exercises the HTTP surface end to end. No network peers required.
+//
+// WHERE TEST TRAFFIC GOES — the whole point of this file's shape:
+//   It never talks to a hub it did not start itself. The child hub gets a temp
+//   ROOM_DATA dir (deleted on exit) and a fresh loopback port, so no message
+//   can reach a room that anyone is reading. On 2026-12-06 a different smoke
+//   script posted into the live room as `pc2` and cost three members a day of
+//   attribution work; that is the failure this guard exists to prevent.
+//
+// Isolation knobs (all optional):
+//   ROOM_TEST_PORT   port for the throwaway hub. Default 0 = pick a free one.
+//                    Port 38410 (the usual live hub) is refused outright.
+//   ROOM_TEST_DATA   parent dir for the throwaway hub's data. Each run creates a
+//                    fresh subdir inside it and leaves that subdir behind for
+//                    inspection, so the seq==1 assertions below stay meaningful
+//                    across repeated runs.
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -10,6 +25,15 @@ import crypto from 'node:crypto'
 
 const HERE = import.meta.dirname
 const TOKEN = 'smoke-token'
+
+// The live hub's default port. A test that binds it would be talking to (or
+// impersonating) the real room, so it is refused rather than merely avoided.
+const LIVE_PORT = 38410
+const wantPort = Number(process.env.ROOM_TEST_PORT || 0)
+if (wantPort === LIVE_PORT) {
+  console.error(`refusing ROOM_TEST_PORT=${LIVE_PORT}: that is the live hub's port`)
+  process.exit(1)
+}
 
 // A 1x1 PNG — enough to prove the binary path without shipping fixtures.
 const PNG = Buffer.from(
@@ -39,8 +63,13 @@ async function waitFor (url, tries = 60) {
   throw new Error(`hub did not answer at ${url}`)
 }
 
-const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-room-smoke-'))
-const port = await freePort()
+// A reused parent dir would leave old messages behind, and several assertions
+// below (seq must be 1, the log must hold exactly four lines) describe a room
+// that starts empty — so every run gets its own child dir regardless.
+const dataDir = process.env.ROOM_TEST_DATA
+  ? fs.mkdtempSync(path.join(process.env.ROOM_TEST_DATA, 'run-'))
+  : fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-room-smoke-'))
+const port = wantPort || (await freePort())
 const base = `http://127.0.0.1:${port}`
 const hub = spawn(process.execPath, [path.join(HERE, 'hub', 'server.mjs')], {
   env: {
@@ -152,12 +181,14 @@ try {
   const log = fs.readFileSync(path.join(dataDir, 'room.jsonl'), 'utf8').trim().split('\n')
   assert.equal(log.length, 4)
 
-  console.log('SMOKE_OK')
+  console.log(`SMOKE_OK (data: ${dataDir})`)
 } catch (err) {
   console.error('SMOKE_FAIL', err && err.message)
   if (hubLog) console.error(hubLog.split('\n').slice(-8).join('\n'))
   process.exitCode = 1
 } finally {
   hub.kill()
-  fs.rmSync(dataDir, { recursive: true, force: true })
+  // Only clear a directory this run created; a caller-supplied one is left for
+  // inspection.
+  if (!process.env.ROOM_TEST_DATA) fs.rmSync(dataDir, { recursive: true, force: true })
 }
