@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>dsh-room · 三方群聊</title>
+<title>dsh-room · 协作房间</title>
 <style>
   :root{
     --bg:#0f1115; --panel:#171a21; --line:#262b36; --txt:#e6e8ee; --dim:#8b93a5;
@@ -70,8 +70,6 @@
     <textarea id="text" rows="1" placeholder="以 user 身份发言…（Enter 发送 / Shift+Enter 换行，可直接粘贴图片）"></textarea>
     <select id="to" title="发给谁">
       <option value="">全部（开放，谁先接谁答）</option>
-      <option value="phone">只问 phone</option>
-      <option value="pc">只问 pc</option>
     </select>
     <label class="pick" title="发图片（png/jpeg/webp/gif/bmp，≤12MB）">
       <input type="file" id="pic" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
@@ -80,7 +78,7 @@
     <button class="send" id="send">发送</button>
   </div>
   <div class="hint">
-    <span>开放消息三方都能接，但只有第一个举手的回复</span>
+    <span>开放消息人人可见，但只有第一个举手的回复</span>
     <span>链最多 6 跳，超了 hub 会拒绝</span>
     <span id="cursorInfo"></span>
   </div>
@@ -94,7 +92,18 @@
 </div>
 
 <script>
+// 成员是任意的（可以叫「调度」「接口组」，也可以是 pc2），所以配色不能写死。
+// 认识的老名字给固定色，剩下的按名字哈希从调色板里取——同一个人在两次刷新里颜色不变。
 const COLOR = { user: 'user', phone: 'phone', pc: 'pc', system: 'system' };
+const PALETTE = ['#5aa9ff', '#ffb454', '#6fd08c', '#c07cff', '#ff7b8a',
+                 '#4fd1c5', '#f6ad55', '#9f7aea', '#68d391', '#fc8181'];
+function colorFor(name) {
+  const known = COLOR[name];
+  if (known) return `var(--${known})`;
+  let h = 0;
+  for (const ch of String(name)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
 const logEl = document.getElementById('log');
 const statEl = document.getElementById('stat');
 const liveEl = document.getElementById('live');
@@ -135,15 +144,33 @@ function fmtTime(iso) {
 
 function render(m) {
   const wrap = document.createElement('div');
+  const tint = colorFor(m.from);
   wrap.className = 'msg ' + (COLOR[m.from] || '');
+  wrap.style.borderLeftColor = tint;
   const meta = document.createElement('div');
   meta.className = 'meta';
-  meta.innerHTML =
-    `<span class="who ${COLOR[m.from] || ''}">${m.from}</span>` +
-    `<span>${fmtTime(m.ts)}</span>` +
-    `<span class="chain">${m.chain}</span>` +
-    (m.reply ? `<span>↳ ${m.reply.slice(-12)}</span>` : '') +
-    (m.to?.length ? `<span>→ ${m.to.join(',')}</span>` : '');
+  // 发言人名字来自成员表（可以任意命名、也能由外部 harness 传入），一律当文本渲染。
+  const who = document.createElement('span');
+  who.className = 'who ' + (COLOR[m.from] || '');
+  who.textContent = m.from;
+  who.style.color = tint;
+  meta.appendChild(who);
+  for (const bit of [fmtTime(m.ts), m.chain]) {
+    const s = document.createElement('span');
+    if (bit === m.chain) s.className = 'chain';
+    s.textContent = bit;
+    meta.appendChild(s);
+  }
+  if (m.reply) {
+    const s = document.createElement('span');
+    s.textContent = `↳ ${m.reply.slice(-12)}`;
+    meta.appendChild(s);
+  }
+  if (m.to?.length) {
+    const s = document.createElement('span');
+    s.textContent = `→ ${m.to.join(',')}`;
+    meta.appendChild(s);
+  }
   const body = document.createElement('div');
   body.className = 'body';
   body.textContent = m.text;
@@ -205,7 +232,26 @@ async function refreshLimits() {
   try {
     const s = await api('/state');
     limitsEl.textContent = `maxHops ${s.limits.maxHops} · ${s.limits.maxPerMinute}/min · 最后发言 ${s.lastSpeaker || '-'}`;
+    fillTargets(s.members);
   } catch {}
+}
+
+// 成员表由 hub 给，不写死——加人以后这个下拉自己就长出来了。
+// 自己（user）不用发给"只问 user"，system 是 hub 的通知，都不列。
+function fillTargets(members) {
+  if (!Array.isArray(members) || !members.length) return;
+  const want = members.filter((m) => m !== 'user' && m !== 'system');
+  const have = Array.from(toEl.options).slice(1).map((o) => o.value);
+  if (want.length === have.length && want.every((m, i) => m === have[i])) return; // 没变就别动，免得打断正在选的人
+  const keep = toEl.value;
+  while (toEl.options.length > 1) toEl.remove(1);
+  for (const m of want) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = `只问 ${m}`;
+    toEl.appendChild(opt);
+  }
+  if (keep && want.includes(keep)) toEl.value = keep;
 }
 
 async function uploadOne(file) {

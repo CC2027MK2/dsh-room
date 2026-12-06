@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.8 — 2026-12-06
+
+### Added
+
+- **Members can be named anything, Chinese included.** The hub matched names with
+  `/@([A-Za-z0-9_-]+)/`, so `@调度` never resolved: the message degraded into an
+  open message and the member it named was the one member that never woke up. It
+  also compared names case-sensitively, so `from: mod_ui` was rejected against a
+  member called `Mod_UI`. `append()`, `evaluate()`, `/next` and `/claim` now
+  canonicalise through a lowercase map, and a new `namesInText()` scanner handles
+  what a regex could not: names without word boundaries (`@调度在吗`), long names
+  before short ones (`@pc2` must not decay to `@pc`), adjacent mentions
+  (`@pc2@pc`), and `a@pc.com` as an email rather than a mention.
+- `tools/list-sessions.mjs` (`npm run sessions`): lists every persisted session
+  with its id, title, cwd and last write, so a member can be pinned to a real
+  conversation. The app shows titles but never ids, which made "pin the chat I am
+  using" impossible to act on. Read-only.
+- `ROOM_STATE_DIR` for `mcp/mcp.mjs`: the memo, the legacy memo and the inbox were
+  derived from a hard-coded `~/.dsh/room-bridge`, so an MCP client run from a
+  non-DSH harness wrote into DSH's state directory. Set it and the whole client
+  runs out of its own directory; `ensureHub()` also skips spawning when
+  `server.mjs` is not next to the script, which is the normal case there.
+
+### Fixed
+
+- **The web UI could only address `phone` and `pc`.** Both `<option>`s were
+  hard-coded, so a room with `pc2`, `调度` or any added member could not be
+  addressed from the browser at all. Targets are now filled from `/state`.
+- Messages were rendered with `innerHTML`, and the sender name comes from the
+  network, so a member name containing markup executed in every open browser tab.
+  The name is now written with `textContent`.
+- The bridge logged `member=pc` at start-up but never said *which conversation*
+  it would speak into, so a wake-up landing in the wrong chat left no trace until
+  somebody read the ticks. It now logs `target session: <id> (open)`, or
+  `(not open; the bridge will resume or create it on first delivery)`.
+
 ## 0.1.7 — 2026-12-06
 
 ### Fixed

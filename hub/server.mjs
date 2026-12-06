@@ -70,6 +70,56 @@ const recent = new Map();   // from -> [timestamp]
 
 const memberSet = new Set(CFG.members);
 
+// 成员名是给人起的，不该要求记住大小写：'MOD_UI' 和 'Mod_UI' 是同一个人。
+// 一律映射到成员表里的 canonical 写法，输出时用 canonical。
+const memberByLower = new Map(CFG.members.map((m) => [String(m).toLowerCase(), String(m)]));
+const canon = (name) => memberByLower.get(String(name || '').trim().toLowerCase()) || null;
+
+// 正文里的 @点名：成员名可以带中文、连字符、下划线（'调度'、'mod-api'、'Mod_UI'）。
+// 旧版正则只认 [A-Za-z0-9_-]，中文名 @ 了等于没 @——消息退化成开放消息，
+// 谁先抢谁答，被点名的那个人反而不被叫醒。
+//
+// 这里从正文里扫 '@' 并按成员表取最长匹配，而不是切词，原因有三：
+//   1. 中文没有词边界，'@调度在吗' 是人最自然的写法，切词会切出 '调度在吗'；
+//   2. 长名优先，'@pc2' 不能被吃成 '@pc'，'@调度助理' 不能被吃成 '@调度'；
+//   3. 两个点名紧挨着（'@pc2@pc'）也要都能认出来。
+// 名字前面紧挨拉丁字母 / 数字 → 那是邮箱或网址里的 @（a@pc.com），不算点名。
+const LOOKS_LIKE_EMAIL = /[\p{Script=Latin}\p{N}]/u;
+// 名字后面紧跟拉丁字母 / 数字 / 下划线 / 连字符 → 是更长的名字（'@pc' 之于 '@pc2'），
+// 不是这个人的点名。中文紧跟则算点名，因为中文本来就不加空格（'@调度在吗'）。
+const CONTINUES_NAME = /[\p{Script=Latin}\p{N}_-]/u;
+
+// 从左到右扫 '@'，每个 '@' 处取**最长**的成员名。这样一条规则的三种情形都自然成立：
+// 长名优先、短名不吃长名、两个点名紧挨着（'@pc2@pc'）也能都认出来。
+function namesInText(text, self) {
+  const names = CFG.members.filter((n) => n !== self);
+  const hit = new Set();
+  let i = 0;
+  let mentionEnd = -1;   // 上一个被认出点名的结束位置
+  while (i < text.length) {
+    const at = text.indexOf('@', i);
+    if (at === -1) break;
+    if (LOOKS_LIKE_EMAIL.test(text.slice(Math.max(0, at - 1), at)) && mentionEnd !== at) {
+      i = at + 1;
+      continue;
+    }
+    let best = null;
+    for (const name of names) {
+      if (best && name.length <= best.length) continue;
+      if (text.slice(at + 1, at + 1 + name.length).toLowerCase() === String(name).toLowerCase()) {
+        best = name;
+      }
+    }
+    if (!best) { i = at + 1; continue; }
+    const end = at + 1 + String(best).length;
+    if (CONTINUES_NAME.test(text.slice(end, end + 1))) { i = at + 1; continue; }
+    hit.add(best);
+    mentionEnd = end;
+    i = end;
+  }
+  return [...hit];
+}
+
 class HttpError extends Error {
   constructor(code, msg) { super(msg); this.code = code; }
 }
@@ -127,6 +177,9 @@ function normalizeKind(kind) {
 }
 
 function append({ from, text, to = [], reply = null, kind = 'chat', files = [] }) {
+  // 大小写不敏感：'MOD_UI' 归一成成员表里的 'Mod_UI'，否则同一个成员会被
+  // 拆成两个人（一个能发、一个收不到）。
+  from = canon(from) || from;
   if (!memberSet.has(from)) throw new HttpError(400, `unknown member: ${from}`);
   kind = normalizeKind(kind);
   const hasFiles = Array.isArray(files) && files.length > 0;
@@ -153,14 +206,10 @@ function append({ from, text, to = [], reply = null, kind = 'chat', files = [] }
   // People type "@phone ..." in the UI and agents copy that habit; without this
   // the message stays "open", the first responder wins, and the named member
   // never gets woken.
-  let addressed = Array.isArray(to) ? to.filter((x) => memberSet.has(x)) : [];
+  let addressed = Array.isArray(to) ? to.map(canon).filter(Boolean) : [];
+  addressed = [...new Set(addressed)];
   if (addressed.length === 0 && typeof text === 'string') {
-    const named = new Set();
-    for (const hit of text.matchAll(/(^|[\s(（,，、])@([A-Za-z0-9_-]+)/g)) {
-      const name = hit[2].toLowerCase();
-      if (name !== from && memberSet.has(name)) named.add(name);
-    }
-    if (named.size > 0) addressed = [...named];
+    addressed = namesInText(text, from);
   }
   const m = {
     seq: ++seq,
@@ -187,6 +236,7 @@ function append({ from, text, to = [], reply = null, kind = 'chat', files = [] }
 /* ---------- 发言判定 ---------- */
 
 function evaluate(m, self) {
+  self = canon(self) || self;
   if (!memberSet.has(self)) return { speak: false, reason: 'unknown-member' };
   // 不是对话就不是「该谁回」的问题。system / self-check 一律不唤醒，
   // 判据是结构化字段 kind，不是正文文案——文案会被下一个写脚本的人改掉。
@@ -395,7 +445,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/next') {
       const self = url.searchParams.get('for');
       if (!self) throw new HttpError(400, 'for required');
-      if (!memberSet.has(self)) throw new HttpError(400, `unknown member: ${self}`);
+      if (!memberSet.has(canon(self) || self)) throw new HttpError(400, `unknown member: ${self}`);
       const since = Number(url.searchParams.get('since') || 0);
       const skipped = [];
       for (const m of messages) {
@@ -428,13 +478,14 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const target = messages.find((m) => m.seq === Number(body.seq));
       if (!target) throw new HttpError(404, 'no such seq');
-      if (!memberSet.has(body.member)) throw new HttpError(400, 'unknown member');
+      const member = canon(body.member);
+      if (!member) throw new HttpError(400, 'unknown member');
       const owner = claims.get(target.seq);
-      if (owner && owner !== body.member) {
+      if (owner && owner !== member) {
         return json(res, 200, { won: false, owner });
       }
-      claims.set(target.seq, body.member);
-      return json(res, 200, { won: true, owner: body.member });
+      claims.set(target.seq, member);
+      return json(res, 200, { won: true, owner: member });
     }
 
     /* 房间状态：给人看的防回环透视 */

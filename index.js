@@ -388,6 +388,31 @@ export function apply (ctx, config = {}) {
 
   log(`apply() url=${base} member=${member} cursor=${cursor} pollMs=${pollMs}`);
 
+  // Name the session this bridge will speak into, once, at start-up. The log
+  // used to say only `member=pc`, so a wake-up landing in the wrong chat (or a
+  // pinned id that no longer exists) left no trace until somebody went looking
+  // through 27 MB of ticks. Resolving is read-only; a miss is not an error here,
+  // because the session may simply be closed and get resumed on first delivery.
+  const sayWhereItSends = () => {
+    const pinned = (config.sessionId || '').trim();
+    if (!pinned) {
+      log('target session: unpinned (the newest human chat will be used)');
+      return;
+    }
+    let agent = null;
+    try {
+      agent = ctx.get('agents')?.get?.(pinned) ?? null;
+    } catch (error) {
+      log(`target session: ${pinned} (lookup failed: ${error.message})`);
+      return;
+    }
+    const live = agent?.session?.id;
+    log(live
+      ? `target session: ${pinned}${live === pinned ? '' : ` → ${live}`} (open)`
+      : `target session: ${pinned} (not open; the bridge will resume or create it on first delivery)`);
+  };
+  sayWhereItSends();
+
   // A fresh install must not replay the room's history into the session: the
   // human already read those lines in the UI. Start where the log ends unless
   // the deployment explicitly asks for a backfill.

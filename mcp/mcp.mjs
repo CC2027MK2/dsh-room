@@ -39,9 +39,12 @@ if (!TOKEN) {
 //   - ~/.dsh/room-bridge/<member>/hub.json   ← 桥（discovery.mjs）写这里，按成员分目录
 //   - ~/.dsh/room-bridge/hub.json            ← 旧版共享根，向后兼容，只读优先但也会被更新
 const LOOPBACK = 'http://127.0.0.1:38410';
-const MEMO_DIR = path.join(os.homedir(), '.dsh', 'room-bridge');
-const MEMO_MEMBER = path.join(MEMO_DIR, SELF, 'hub.json');
-const MEMO_LEGACY = path.join(MEMO_DIR, 'hub.json');
+// 状态目录：桥写 memo、这里存收件箱。DSH 下默认沿用 ~/.dsh/room-bridge；
+// 别的 harness（Trae / Claude Desktop / Cursor…）没有 .dsh 目录，用 ROOM_STATE_DIR
+// 指到自己的地方即可，别往别人家的目录里塞文件。
+const STATE_DIR = process.env.ROOM_STATE_DIR || path.join(os.homedir(), '.dsh', 'room-bridge');
+const MEMO_MEMBER = path.join(STATE_DIR, SELF, 'hub.json');
+const MEMO_LEGACY = path.join(STATE_DIR, 'hub.json');
 const PROBE_TIMEOUT_MS = 1000;
 
 const trimUrl = (u) => String(u || '').replace(/\/+$/, '');
@@ -139,6 +142,10 @@ function ensureHub() {
     if (explicit && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(explicit)) return;
     // 谁都没应答：只有本机才由我拉起；远端 hub 没得拉，也不该拉。
     if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(BASE)) return;
+    // 从 npm 装到别的 harness 里时 server.mjs 可能不在这份 mcp.mjs 旁边
+    // （比如只把 mcp.mjs 单独拷出来）。找不到就别 spawn 一个必然失败的进程。
+    const hubScript = path.join(HERE, 'server.mjs');
+    if (!fs.existsSync(hubScript)) return;
     try {
       // Hand the child the same member list this client was configured for.
       // Without it the hub falls back to its built-in default and a member that
@@ -148,7 +155,7 @@ function ensureHub() {
       if (!env.ROOM_MEMBERS && file.members) {
         env.ROOM_MEMBERS = Array.isArray(file.members) ? file.members.join(',') : String(file.members);
       }
-      const child = spawn(process.execPath, [path.join(HERE, 'server.mjs')], {
+      const child = spawn(process.execPath, [hubScript], {
         cwd: HERE,
         detached: true,
         stdio: 'ignore',
@@ -220,7 +227,7 @@ function filesOf(m) {
     .join('\n');
 }
 
-const INBOX = path.join(os.homedir(), '.dsh', 'room-bridge', 'inbox');
+const INBOX = path.join(STATE_DIR, 'inbox');
 
 const TOOLS = [
   {

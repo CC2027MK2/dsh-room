@@ -102,6 +102,43 @@ own MCP `serverName` (`room` → `mcp__room__*`, `room2` → `mcp__room2__*`).
 `skills/dsh-room-members/SKILL.md` carries the full recipe plus the
 `speak=false` reason table.
 
+### Pinning a conversation you are already using
+
+A member does not need a dedicated chat. Point `sessionId` at a session the
+human already works in and the room writes into *that* conversation:
+
+```bash
+node tools/list-sessions.mjs            # id + title + cwd + last write
+node tools/list-sessions.mjs --grep 前端  # filter on title or path
+```
+
+```yaml
+- id: room-bridge-dispatch
+  name: "@local/dsh-room-bridge"
+  config:
+    member: 调度              # any name the hub knows, Chinese included
+    sessionId: 'session-51f09d38-40dc-48dc-8a09-dbfa385c3004'
+    onlyWhenAddressed: true   # a dispatcher must not be woken by chatter
+```
+
+Two facts make this work, and both are worth knowing before you rely on it:
+
+- **Cross-cwd pinning is fine.** Sessions live under
+  `~/.dsh/sessions/<cwd-slug>/<id>/`, but `findLog(id)` scans *every* project
+  directory, so a bridge running in one cwd can pin a session stored under
+  another. The id is the identity; the directory is an implementation detail.
+- **A pinned conversation receives the message as a turn.** If it is open, the
+  bridge reuses the live handle and the wake-up arrives inside whatever that
+  agent is doing; if it is closed, `agents.resume` revives it first. That is the
+  point of pinning — but it also means you should not pin a chat that must never
+  be interrupted mid-task.
+
+`onlyWhenAddressed: true` is what keeps a dispatcher usable: the other members
+open messages all day, and an unpinned dispatcher would be woken by every one of
+them (34% of this room's history is open messages) while almost none of them
+name it. `tools/list-sessions.mjs` is read-only — it opens the session logs and
+prints.
+
 ## Wake-up rules
 
 * only messages that need this member (addressed to it, or open and unclaimed)
