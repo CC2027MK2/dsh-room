@@ -74,6 +74,7 @@
   .mrow.base .nm{color:var(--dim)}
   .mrow .tag{font-size:10px;color:var(--dim);border:1px solid var(--line);
              border-radius:999px;padding:1px 6px}
+  .mrow .tag.host{color:#ffd479;border-color:#5a4a2a}
   #seatName{width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--line);
             background:#0d0f14;color:var(--txt);font:inherit;outline:none}
   #sessionPick{width:100%}
@@ -280,6 +281,11 @@ async function refreshLimits() {
   try {
     const s = await api('/state');
     limitsEl.textContent = `maxHops ${s.limits.maxHops} · ${s.limits.maxPerMinute}/min · 最后发言 ${s.lastSpeaker || '-'}`;
+    // 有主持人时，"全部"就是"和主持人说话"——下拉框第一项直接这么说，
+    // 省得用户去猜开放消息到底谁接。
+    if (s.hostMember) {
+      toEl.options[0].textContent = `全部（${s.hostMember}接，等同不点名）`;
+    }
     fillTargets(s.members);
   } catch {}
 }
@@ -331,6 +337,14 @@ function renderMembers(state) {
       const tag = document.createElement('span');
       tag.className = 'tag';
       tag.textContent = '配置';
+      row.appendChild(tag);
+    }
+
+    if (state?.hostMember === name) {
+      const tag = document.createElement('span');
+      tag.className = 'tag host';
+      tag.textContent = '主持';
+      tag.title = '用户不点名时说的话由它接';
       row.appendChild(tag);
     }
 

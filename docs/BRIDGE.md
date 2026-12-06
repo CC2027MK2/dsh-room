@@ -103,6 +103,44 @@ If `agents.resume` fails (session deleted, storage moved), the seat's cursor is
 advanced anyway so the same undeliverable message is not retried every poll, and
 the failure is logged once.
 
+## The host
+
+One member may be nominated as the room's host (`hostMember` on the hub, or
+`ROOM_HOST_MEMBER`). Its bridge is an ordinary pinned bridge — the difference is
+entirely on the hub side, in `evaluate()`:
+
+```
+user sends "进度怎么样了" (no @)     →  host: open              pc/pc2/seat: host-takes-open
+user sends "@pc 看下这个"            →  pc: addressed           host: not-addressed
+pc   sends "pc2，你好了吗" (no @)    →  pc2: open               host: not-from-user
+```
+
+So `onlyWhenAddressed: false` is correct for the host: the hub has already decided
+which unaddressed messages reach it, and setting the bridge to "only when
+mentioned" would silence exactly the messages it exists for.
+
+Pin the host to a session of its own (`sessionId: 'room-host'`,
+`createIfMissing: true`) rather than to a conversation someone is working in. Two
+reasons: the host is meant to outlive any single task, and a pinned conversation
+receives room traffic as a **turn** — taking one from a session that is mid-work
+interrupts it.
+
+The first unaddressed message creates that session and injects one turn:
+
+```
+next: seq<=250 speak=true reason=open cursor=250
+claim seq=250 won=true owner=主持人
+session room-host: resume failed (session "room-host" not found)
+session room-host: created
+injected 1 message(s) into room-host
+```
+
+`dsh-agent import unavailable (...); creating without a model selection` is
+expected on this machine: the bridge cannot resolve `@deepseek-ai/dsh-agent` from
+its own directory, so a freshly created session gets its provider/model from
+`agentDefaultModel` instead of installing a selection service. The session runs
+either way; the model picker in that conversation may need one manual choice.
+
 ## Instance guard
 Hot reinstalls (install → disable → enable) do not dispose old timers, and the
 ESM module cache keeps serving the old code. The bridge therefore claims

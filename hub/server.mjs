@@ -40,6 +40,10 @@ const CFG = {
   host: String(pick(process.env.ROOM_HOST, 'host', '0.0.0.0')),
   maxHops: Number(pick(process.env.ROOM_MAX_HOPS, 'maxHops', 6)),
   maxPerMinute: Number(pick(process.env.ROOM_RATE, 'maxPerMinute', 12)),
+  // 主持人（host）。注意别和上面那个 host（绑定地址）混了：这里是房间里的一个
+  // 成员名。配了它，用户不点名说的话就归它接，房间里的其它成员不会被一句
+  // "在吗"全体吵醒。
+  hostMember: String(pick(process.env.ROOM_HOST_MEMBER, 'hostMember', '')).trim(),
 };
 
 const TOKEN = process.env.ROOM_TOKEN || FILE_CFG.token || (() => {
@@ -120,6 +124,11 @@ function refreshMembers() {
 }
 
 const canon = (name) => memberByLower.get(String(name || '').trim().toLowerCase()) || null;
+
+// 主持人必须真的是成员，否则这条规则会指向一个永远不会被唤醒的名字。
+// 配错时宁可当作没配，也不要让用户的消息落进一个黑洞。
+const hostOf = () => (CFG.hostMember ? canon(CFG.hostMember) || '' : '');
+const HOST_MISSING = Boolean(CFG.hostMember) && !canon(CFG.hostMember);
 
 // 席位对外只暴露「名字 + 会话」，不把 sessionId 之外的内部字段漏给浏览器。
 const publicSeat = (s) => ({
@@ -312,6 +321,20 @@ function evaluate(m, self) {
 
   if (addressedMe) return { speak: true, reason: 'addressed', claim: false };
 
+  // 主持人。房间里有它就有一条默认的对话对象：用户不点名说的话是冲它说的，
+  // 不该把 pc / pc2 这些正在干活的成员一起吵醒 —— 一句"在吗"唤醒整屋子，
+  // 是这个房间最早暴露出来的问题（34% 的历史是开放消息）。
+  //
+  // 只拦 from=user 的开放消息。成员之间的开放对话（pc 问 pc2、pc2 回 pc）照旧
+  // 谁先举手谁接，否则它们没法不点名地闲聊，而主持人也不该被这些内部对话拖进去。
+  const host = hostOf();
+  if (host && m.from === 'user' && self !== host) {
+    return { speak: false, reason: 'host-takes-open' };
+  }
+  if (host && m.from !== 'user' && self === host) {
+    return { speak: false, reason: 'not-from-user' };
+  }
+
   // 开放式消息：谁先举手谁接；刚说完的一方不再连说
   if (lastSpeaker() === self) return { speak: false, reason: 'self-last' };
   const owner = claims.get(m.seq);
@@ -431,7 +454,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
     if (url.pathname === '/health') {
-      return json(res, 200, { ok: true, seq, members: members(), auth: Boolean(TOKEN), maxFileBytes: MAX_FILE_BYTES });
+      return json(res, 200, { ok: true, seq, members: members(), host: hostOf() || null, auth: Boolean(TOKEN), maxFileBytes: MAX_FILE_BYTES });
     }
 
     // 静态 UI：不鉴权，页面自己收 token
@@ -552,6 +575,7 @@ const server = http.createServer(async (req, res) => {
         members: members(),
         baseMembers: BASE_MEMBERS,
         seats: seats.map(publicSeat),
+        hostMember: hostOf() || null,
         limits: { maxHops: CFG.maxHops, maxPerMinute: CFG.maxPerMinute },
         lastSpeaker: lastSpeaker(),
         counts,
@@ -681,6 +705,8 @@ server.listen(CFG.port, CFG.host, () => {
   const auth = TOKEN ? 'token 已启用' : '⚠ 无 token（仅建议本机/可信内网）';
   console.log(`[room] http://${CFG.host}:${CFG.port}  members=${members().join(',')}`);
   if (seats.length) console.log(`[room] seats: ${seats.map((s) => `${s.member}→${s.id}`).join(', ')}`);
+  if (hostOf()) console.log(`[room] host: ${hostOf()}（用户不点名的话由它接）`);
+  else if (HOST_MISSING) console.log(`[room] ⚠ hostMember "${CFG.hostMember}" 不在成员表里，已忽略`);
   console.log(`[room] 日志 ${LOG_PATH}  seq=${seq}  ${auth}`);
   console.log(`[room] 防回环 maxHops=${CFG.maxHops} rate=${CFG.maxPerMinute}/min`);
 });

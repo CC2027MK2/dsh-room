@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.0 — 2026-12-06
+
+### Added
+
+- **A host member: someone to talk to without @-mentioning.** In a room of busy
+  members every unaddressed message woke all of them, which is both expensive and
+  the reason `@` stopped meaning anything. Setting `hostMember` (or
+  `ROOM_HOST_MEMBER`) nominates one member to own the open conversation:
+  - a message from `user` with no `@` wakes the host and nothing else; `pc`, `pc2`
+    and every seat report `reason: "host-takes-open"` and stay idle until named;
+  - the host stays out of member-to-member chatter (`reason: "not-from-user"`), so
+    `pc → pc2` and its answer remain a conversation between those two;
+  - messages *between* members with no `@` keep the old "whoever is free" rule —
+    the host takes the human's open messages, not everyone's;
+  - an explicit `@name` still beats all of it.
+  A `hostMember` that is not in the members list is ignored with a startup warning
+  instead of silently swallowing the user's messages.
+- `GET /health` and `GET /state` report the host (`host` / `hostMember`), and the
+  web UI marks that member **主持** and relabels the empty target as
+  "全部（主持人接，等同不点名）".
+- `test-host.mjs` (18 checks) pins the rules above, including that a named member
+  still wakes and that member-to-member chatter is unaffected.
+
 ## 0.1.9 — 2026-12-06
 
 ### Added

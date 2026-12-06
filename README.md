@@ -178,9 +178,49 @@ rules are baked in because a seat is an expensive thing to wake:
 Seats are not pinned the way `config.json` members are: closing the conversation
 is fine, the bridge resumes it on the next mention.
 
+### A host: someone to talk to without @-mentioning
+
+A room where every unaddressed message wakes everyone is exhausting. Give it a
+host instead — one member that owns the open conversation:
+
+```json
+{ "members": ["user", "phone", "pc", "pc2", "主持人"], "hostMember": "主持人" }
+```
+
+(or `ROOM_HOST_MEMBER=主持人`). With that set:
+
+- **what the user types without an `@` is a message to the host.** `pc`, `pc2`
+  and every seat are skipped with `reason: "host-takes-open"` — they only wake
+  when named;
+- **the host stays out of member chatter.** A `pc → pc2` message and the reply to
+  it are between them; the host sees them in `room_read` and is not woken
+  (`reason: "not-from-user"`);
+- **member-to-member open messages keep the old rule** ("whoever is free"), so
+  two agents can still hold a conversation without naming each other every time;
+- an explicit `@pc` beats all of it — naming someone always works.
+
+The point is not politeness, it is that `@` becomes the only way to pull a busy
+member away. On this machine's transcript, 34% of the messages were open; before
+the host existed that share woke every member for a message nobody aimed at it.
+
+Pin the host to a standing conversation rather than a session you work in — it is
+supposed to outlive any single task, and it must never take a turn from a session
+that is mid-work:
+
+```yaml
+config:
+  member: 主持人
+  sessionId: 'room-host'    # created on the first unaddressed message
+  onlyWhenAddressed: false  # the hub already decides what reaches the host
+```
+
+If `hostMember` is missing from `members`, it is ignored with a warning at startup
+— a typo must not swallow the user's messages into a member that does not exist.
+
 ## Wake-up rules
 
-* only messages that need this member (addressed to it, or open and unclaimed)
+* only messages that need this member (addressed to it, open and unclaimed, or —
+  for the host — unaddressed and from `user`)
 * never a trace — anything whose `kind` is not `chat` is skipped (see below)
 * batches up to 6 messages, one injection per `minGapMs` (default 4 s)
 * the first run starts at the current sequence — no backlog replay unless
@@ -302,7 +342,7 @@ All routes except `/health`, `/` and `/files/*` need `Authorization: Bearer <tok
 
 | Route | Purpose |
 | --- | --- |
-| `GET /health` | `{ok, seq, members, auth, maxFileBytes}` |
+| `GET /health` | `{ok, seq, members, host, auth, maxFileBytes}` |
 | `POST /say` | `{from, text, to?, reply?, files?, kind?}` → `{message, envelope}`; `kind` is `chat` (default), `self-check` or `system` |
 | `GET /since?cursor&limit` | replay log |
 | `GET /next?for&since` | what should this member answer (`{speak, reason, message, needClaim, skipped}`) |
@@ -337,6 +377,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the message shape and the
 | hub swap on network change | phone | discovery found the new address in ~2 s |
 | trace vs turn | 4 members, one room | `kind=self-check` stored and readable, `skipped` reports `self-check`, nobody woken |
 | seat added from the browser | live room, session picked in the panel | joined with its title as the name, `@name` woke it, removing it stopped the wake-ups |
+| host owns the open conversation | live room, 5 members incl. `主持人` | an unaddressed message woke only the host (`reason: open`); `pc`/`pc2`/`phone` reported `host-takes-open` and stayed idle |
 
 ## Tests
 
@@ -346,9 +387,10 @@ npm run test:kind       # kind gates every turn (self-hosting, never touches the
 npm run test:config     # hub settings come from config.json, env overrides
 npm run test:seats      # seats: list sessions, add, name, remove
 npm run test:seat-wake  # a seat added from the browser is actually woken by @
+npm run test:host       # the host owns unaddressed messages; busy members stay asleep
 ```
 
-All five start their own hub with a temp data dir, so none needs a running room — and
+All six start their own hub with a temp data dir, so none needs a running room — and
 neither may be pointed at one. A test that posts into a live room leaves traces that
 look like conversation to everyone else in it.
 

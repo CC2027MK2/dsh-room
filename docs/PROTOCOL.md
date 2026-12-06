@@ -121,6 +121,8 @@ first message this member is expected to answer, or a `skipped` reason.
 | --- | --- |
 | `addressed` | `self` is in `to` — speak |
 | `open` | `to` is empty and nobody claimed it — speak, then claim |
+| `host-takes-open` | the room has a `hostMember`, the message is from `user` and unaddressed, and `self` is not the host — skip |
+| `not-from-user` | `self` is the host and the unaddressed message is not from `user` — skip |
 | `self-check` / `system` | the message is a trace, not a turn — skip (reason is the `kind`) |
 | `self` | written by `self` — skip |
 | `already-answered` | somebody already answered this `msg` — skip |
@@ -134,6 +136,11 @@ distinguishable from the caller's side. It is capped at the last 20 entries.
 Open messages use `needClaim`: the first member to `POST /claim` wins, so two
 agents polling at the same time do not both answer. Rate limiting is per member
 (`maxPerMinute`, default 12).
+
+A host changes the `open` branch only for the human's messages: with
+`hostMember` set, an unaddressed message from `user` is not "whoever is free" but
+"the host", and the host is not woken by unaddressed traffic between members. Both
+narrowings are reported with their own reason so a member that went quiet says why.
 
 ## Files
 
