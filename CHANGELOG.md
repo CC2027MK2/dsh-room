@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.7 — 2026-12-06
+
+### Fixed
+
+- **A hub started by the MCP client came up missing a member.** `ensureHub()`
+  passed only `ROOM_TOKEN` to the child, so `hub/server.mjs` fell back to its
+  built-in `user,phone,pc` and a member such as `pc2` got `/next 400 unknown
+  member: pc2` on every poll — while the bridge looked like the broken half. The
+  child now inherits the member list, and `server.mjs` reads `config.json` itself
+  (`port`, `host`, `members`, `maxHops`, `maxPerMinute`, `token`), so every
+  launcher — `start.ps1`, `room-hub.ps1`, `ensureHub()` — lands on the same
+  settings. Environment variables still win over the file.
+- `start.ps1` wrote a `config.json` holding only `url` and `token`, and started
+  node without `ROOM_MEMBERS`. It now writes the full object including members.
+
+### Added
+
+- `test-hub-config.mjs` (`npm run test:config`): proves settings come from
+  `config.json`, that env beats the file, and that a `"a, b"` members string is
+  accepted like an array. CI runs it next to the other two.
+
 ## 0.1.6 — 2026-12-06
 
 ### Fixed

@@ -101,6 +101,17 @@ trusting it and writes the winner back to both. That split — bridge writing pe
 member, MCP reading the shared root — is what used to pin a dead DHCP address
 after every network change.
 
+## Hub configuration
+
+`hub/server.mjs` reads `port`, `host`, `members`, `maxHops`, `maxPerMinute` and
+`token` from a `config.json` next to it, with `ROOM_*` environment variables
+taking precedence. Every launcher — `start.ps1`, `room-hub.ps1`, and the MCP
+client's `ensureHub` — therefore agrees on one member list instead of each
+supplying its own. A launcher that passes only the token used to produce a hub
+with the built-in `user,phone,pc` default, and the missing member's bridge then
+logged `/next 400 unknown member` on every poll — a hub missing a name is
+indistinguishable from a broken bridge in the logs.
+
 ## Log volume
 
 An unreachable hub turns every poll into a `tick failed` line: at the 1.5 s

@@ -12,16 +12,37 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.ROOM_DATA || path.join(HERE, 'data');
 const LOG_PATH = path.join(DATA_DIR, 'room.jsonl');
 
+// config.json next to this file is the durable record of how the hub should run;
+// env still wins so a test or a one-off run can override without editing a file.
+// This matters because more than one launcher starts the hub (start.ps1,
+// room-hub.ps1, and the MCP client's ensureHub) and a launcher that forgets to
+// pass ROOM_MEMBERS used to produce a hub that silently lacked a member.
+function readConfig() {
+  try {
+    let s = fs.readFileSync(path.join(HERE, 'config.json'), 'utf8');
+    if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+    const j = JSON.parse(s);
+    return j && typeof j === 'object' ? j : {};
+  } catch { return {}; }
+}
+const FILE_CFG = readConfig();
+
+const pick = (env, key, dflt) => {
+  if (env !== undefined && env !== '') return env;
+  return FILE_CFG[key] !== undefined ? FILE_CFG[key] : dflt;
+};
+const memberList = (v) => (Array.isArray(v) ? v : String(v).split(','))
+  .map((s) => String(s).trim()).filter(Boolean);
+
 const CFG = {
-  port: Number(process.env.ROOM_PORT || 38410),
-  host: process.env.ROOM_HOST || '0.0.0.0',
-  maxHops: Number(process.env.ROOM_MAX_HOPS || 6),
-  maxPerMinute: Number(process.env.ROOM_RATE || 12),
-  members: (process.env.ROOM_MEMBERS || 'user,phone,pc')
-    .split(',').map((s) => s.trim()).filter(Boolean),
+  port: Number(pick(process.env.ROOM_PORT, 'port', 38410)),
+  host: String(pick(process.env.ROOM_HOST, 'host', '0.0.0.0')),
+  maxHops: Number(pick(process.env.ROOM_MAX_HOPS, 'maxHops', 6)),
+  maxPerMinute: Number(pick(process.env.ROOM_RATE, 'maxPerMinute', 12)),
+  members: memberList(pick(process.env.ROOM_MEMBERS, 'members', 'user,phone,pc')),
 };
 
-const TOKEN = process.env.ROOM_TOKEN || (() => {
+const TOKEN = process.env.ROOM_TOKEN || FILE_CFG.token || (() => {
   try { return fs.readFileSync(path.join(HERE, 'token'), 'utf8').trim(); } catch { return ''; }
 })();
 

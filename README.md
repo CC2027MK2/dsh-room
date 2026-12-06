@@ -89,6 +89,14 @@ to the profile patch, by contrast, sits dormant until the next start).
 ROOM_MEMBERS='user,phone,pc,pc2' node server.mjs   # hub must know the name
 ```
 
+The hub also reads `members` (plus `port`, `host`, `maxHops`, `maxPerMinute`,
+`token`) from a `config.json` next to `server.mjs`, so a launcher that forgets to
+pass the list still gets the right one. Environment variables win over the file —
+that is what lets a test run against a temp config without touching the real one.
+A hub that lacks a member name does not fail loudly: it answers
+`/next 400 unknown member`, which looks exactly like a broken bridge. Set the
+list in one place and let every launcher read it.
+
 The two rows must agree on `member` / `env.ROOM_SELF`, and each member needs its
 own MCP `serverName` (`room` → `mcp__room__*`, `room2` → `mcp__room2__*`).
 `skills/dsh-room-members/SKILL.md` carries the full recipe plus the
@@ -252,11 +260,12 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the message shape and the
 ## Tests
 
 ```sh
-npm run smoke      # HTTP surface, throwaway hub on a random port
-npm run test:kind  # kind gates every turn (self-hosting, never touches the real room)
+npm run smoke       # HTTP surface, throwaway hub on a random port
+npm run test:kind   # kind gates every turn (self-hosting, never touches the real room)
+npm run test:config # hub settings come from config.json, env overrides
 ```
 
-Both start their own hub with a temp data dir, so neither needs a running room — and
+All three start their own hub with a temp data dir, so none needs a running room — and
 neither may be pointed at one. A test that posts into a live room leaves traces that
 look like conversation to everyone else in it.
 

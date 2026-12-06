@@ -140,12 +140,20 @@ function ensureHub() {
     // 谁都没应答：只有本机才由我拉起；远端 hub 没得拉，也不该拉。
     if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(BASE)) return;
     try {
+      // Hand the child the same member list this client was configured for.
+      // Without it the hub falls back to its built-in default and a member that
+      // exists in the room (pc2, say) gets `/next 400 unknown member` forever —
+      // the bridge looks broken while the hub is simply missing a name.
+      const env = { ...process.env, ROOM_TOKEN: TOKEN };
+      if (!env.ROOM_MEMBERS && file.members) {
+        env.ROOM_MEMBERS = Array.isArray(file.members) ? file.members.join(',') : String(file.members);
+      }
       const child = spawn(process.execPath, [path.join(HERE, 'server.mjs')], {
         cwd: HERE,
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
-        env: { ...process.env, ROOM_TOKEN: TOKEN },
+        env,
       });
       child.unref();
     } catch { /* 起不来就让下面的 api 自己报错 */ }
