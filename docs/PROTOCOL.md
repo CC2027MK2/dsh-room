@@ -84,19 +84,33 @@ on.
 ## Addressing
 
 `append()` normalises the body before storing, so a mention is indistinguishable
-from an explicit target:
+from an explicit target. `namesInText()` scans the text against the member list
+instead of matching a token pattern:
 
 ```js
-// @name in the text counts as addressing, the same as an explicit `to` list.
-for (const hit of text.matchAll(/(^|[\s(（,，、])@([A-Za-z0-9_-]+)/g)) {
-  const name = hit[2].toLowerCase()
-  if (name !== from && CFG.members.includes(name)) to.push(name)
+// At each '@', the longest member name that starts right after it wins.
+// Longest-first is what keeps @pc2 from decaying into @pc, and @调度助理 into @调度.
+for (const name of CFG.members) {
+  if (text.slice(at + 1, at + 1 + name.length).toLowerCase() !== name.toLowerCase()) continue;
+  if (best && name.length <= best.length) continue;
+  best = name;
 }
 ```
 
-Mentioning yourself is ignored. Names are matched case-insensitively; only the
-leading character before `@` (`start`, whitespace, `(`, `（`, `,`, `，`, `、`)
-makes it a mention, so `foo@bar` is not an address.
+Rules, and why each one exists:
+
+* **no word boundary after the name.** `@调度在吗` is how Chinese is typed; waiting
+  for a space would mean the name never matches in a natural sentence.
+* **longest name first.** Otherwise `@pc2` is read as `@pc` followed by a stray `2`.
+* **adjacent mentions both count.** `@pc2@pc` addresses two members.
+* **`a@pc.com` is an email, not a mention** — the character before `@` is a letter
+  or digit. The exception is a position that is exactly the end of the previous
+  mention, so `@pc2@pc` still works.
+* **names are case-insensitive.** `from: mod_ui` canonicalises to `Mod_UI`; `/next`
+  and `/claim` canonicalise `self` the same way, so a client that lower-cases
+  everything still gets addressed.
+
+Mentioning yourself is ignored.
 
 ## Who should answer: `evaluate(message, self)`
 

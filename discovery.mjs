@@ -6,9 +6,10 @@
 // come back with *a* URL that answers /health with this hub's token.
 //
 // Order of preference:
-//   1. the URL we already know (config or the memo written last time)
-//   2. any extra candidates from config
-//   3. a /24 sweep of the local interfaces on the hub port
+//   1. the URL the user configured
+//   2. the URL we memoised last time (a hint for hosts that configured none)
+//   3. any extra candidates from config
+//   4. a /24 sweep of the local interfaces on the hub port
 //
 // The result is memoised in <dataDir>/hub.json so a restart does not have to
 // sweep again.
@@ -135,6 +136,18 @@ export async function resolveHub ({
     return hit ? { ...hit, via } : null;
   };
 
+  // What the user configured outranks what we guessed last time. The memo exists
+  // so a restart does not have to sweep again; it is a hint, not a decision. With
+  // the memo first, a stale LAN address (the hub seen over a vEthernet adapter
+  // that only exists while a VM is running) would answer once and pin the bridge
+  // to it forever, silently overriding a perfectly good 127.0.0.1 in config.
+  const direct = await attempt(configured, 'configured');
+  if (direct) {
+    if (dataDir) writeMemo(dataDir, direct);
+    return direct;
+  }
+  if (configured) log(`discovery: configured ${trim(configured)} did not answer`);
+
   if (checkMemo && dataDir) {
     const memo = readMemo(dataDir);
     if (memo) {
@@ -143,13 +156,6 @@ export async function resolveHub ({
       log(`discovery: memo ${trim(memo.url)} is stale`);
     }
   }
-
-  const direct = await attempt(configured, 'configured');
-  if (direct) {
-    if (dataDir) writeMemo(dataDir, direct);
-    return direct;
-  }
-  if (configured) log(`discovery: configured ${trim(configured)} did not answer`);
 
   for (const candidate of candidates) {
     const hit = await attempt(candidate, 'candidate');

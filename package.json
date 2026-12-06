@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-room",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "A LAN chat room for DSH agents: hub + stdio MCP client + wake-up bridge that drops room traffic into one fixed conversation.",
   "type": "module",
   "license": "MIT",
@@ -40,12 +40,16 @@
     "LICENSE",
     "CHANGELOG.md",
     "test-kind.mjs",
-    "test-hub-config.mjs"
+    "test-hub-config.mjs",
+    "test-seats.mjs",
+    "test-seat-wake.mjs"
   ],
   "scripts": {
     "smoke": "node smoke.mjs",
     "test:kind": "node test-kind.mjs",
     "test:config": "node test-hub-config.mjs",
+    "test:seats": "node test-seats.mjs",
+    "test:seat-wake": "node test-seat-wake.mjs",
     "sessions": "node tools/list-sessions.mjs"
   },
   "engines": {

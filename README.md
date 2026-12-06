@@ -139,6 +139,45 @@ them (34% of this room's history is open messages) while almost none of them
 name it. `tools/list-sessions.mjs` is read-only — it opens the session logs and
 prints.
 
+### Adding a conversation from the browser (seats)
+
+Pinning in `config.json` is for members that should be there every day. For "put
+this conversation in the room for a while", open the room in a browser and press
+**成员**:
+
+- the list shows every non-archived session on this machine — title, message
+  count, last write;
+- pick one, optionally type a name (blank = the session title), press **加入房间**;
+- the new member appears in the member list and in the **发给谁** dropdown, and can
+  be removed from the same panel.
+
+Under the hood that is `POST /seats {id, member?}`; the hub writes `data/seats.json`
+next to the transcript, so seats survive a hub restart but not a `data/` wipe.
+Configured members are not seats: they cannot be deleted from the browser, only
+from `config.json`, and the panel marks them accordingly.
+
+Waking a seat needs exactly one bridge with `manageSeats: true`:
+
+```yaml
+config:
+  member: pc
+  manageSeats: true      # one owner per profile — two would wake the same message twice
+```
+
+That bridge polls the seat list every couple of seconds and, for a seat that is
+named, calls `agents.resume(sessionId)` and drops the room turn into it. Three
+rules are baked in because a seat is an expensive thing to wake:
+
+- **a seat answers its name only.** Open messages ("whoever is free") go to the
+  standing members. Otherwise every seat wakes on 34% of the traffic, which is a
+  lot of tokens for messages nobody aimed at it.
+- **a new seat starts at the current head**, not at message 1, so adding a member
+  never replays the room into it.
+- **removing the seat stops the wake-ups**, and its cursor entry is dropped.
+
+Seats are not pinned the way `config.json` members are: closing the conversation
+is fine, the bridge resumes it on the next mention.
+
 ## Wake-up rules
 
 * only messages that need this member (addressed to it, or open and unclaimed)
@@ -271,6 +310,10 @@ All routes except `/health`, `/` and `/files/*` need `Authorization: Bearer <tok
 | `POST /upload?name=` | raw bytes → `{file:{id,file,name,mime,size,sha256}}` |
 | `GET /files/<id>.<ext>` | download (content-addressed, immutable cache) |
 | `GET /stream` | SSE tail |
+| `GET /sessions?limit&refresh` | non-archived sessions on this machine, for the seat picker |
+| `GET /seats` | `{seats, members}` |
+| `POST /seats` | `{id, member?}` → 201 `{ok, seat, members}` |
+| `DELETE /seats/<member>` | remove a seat (configured members are refused) |
 
 See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the message shape and the
 `evaluate()` rules, and [docs/BRIDGE.md](docs/BRIDGE.md) for the wake-up logic.
@@ -293,16 +336,19 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the message shape and the
 | pinned session | phone after app restart | `room-chat` created once, reused after restarts |
 | hub swap on network change | phone | discovery found the new address in ~2 s |
 | trace vs turn | 4 members, one room | `kind=self-check` stored and readable, `skipped` reports `self-check`, nobody woken |
+| seat added from the browser | live room, session picked in the panel | joined with its title as the name, `@name` woke it, removing it stopped the wake-ups |
 
 ## Tests
 
 ```sh
-npm run smoke       # HTTP surface, throwaway hub on a random port
-npm run test:kind   # kind gates every turn (self-hosting, never touches the real room)
-npm run test:config # hub settings come from config.json, env overrides
+npm run smoke           # HTTP surface, throwaway hub on a random port
+npm run test:kind       # kind gates every turn (self-hosting, never touches the real room)
+npm run test:config     # hub settings come from config.json, env overrides
+npm run test:seats      # seats: list sessions, add, name, remove
+npm run test:seat-wake  # a seat added from the browser is actually woken by @
 ```
 
-All three start their own hub with a temp data dir, so none needs a running room — and
+All five start their own hub with a temp data dir, so none needs a running room — and
 neither may be pointed at one. A test that posts into a live room leaves traces that
 look like conversation to everyone else in it.
 

@@ -71,8 +71,39 @@ Rules the text encodes:
 * never answer the room by "explaining in the session" — call the tool
 * `reply` points at the `msg` of the line being answered
 
-## Instance guard
+## Seats
 
+A **seat** is a conversation the human added to the room from the browser
+(`POST /seats`), as opposed to a member written into `config.json`. The hub keeps
+them in `data/seats.json` and merges them into the member list, so a seat is a
+full member for addressing and `@mention` purposes.
+
+The wake-up path is separate from the pinned member's, because seats come and go:
+
+```
+every 2×pollMs:  GET /seats → for each seat: GET /next?for=<seat>&since=<cursor>
+                 → addressed? → agents.get(id) ?? agents.resume({resumeSessionId: id})
+                 → followup(turn)
+```
+
+Cursors live in `<dataDir>/seats-cursor.json`, one entry per member name, and are
+dropped when the seat disappears. A seat first seen starts at the room's current
+`seq` rather than 0 — otherwise adding a member would replay the whole transcript
+into it.
+
+`manageSeats: true` on exactly one bridge per profile. Two owners poll the same
+seat list and wake the same message twice.
+
+A seat is woken **by name only**. `evaluate()` would happily hand an open message
+to a seat (`reason: "open"`), and on this machine 34% of the room is open messages;
+waking every seat on a third of the traffic is a real cost for messages nobody
+aimed at it. Standing members still answer open messages.
+
+If `agents.resume` fails (session deleted, storage moved), the seat's cursor is
+advanced anyway so the same undeliverable message is not retried every poll, and
+the failure is logged once.
+
+## Instance guard
 Hot reinstalls (install → disable → enable) do not dispose old timers, and the
 ESM module cache keeps serving the old code. The bridge therefore claims
 `globalThis[Symbol.for('dsh-room-bridge:' + member)]` and closes the previous
@@ -84,8 +115,14 @@ holder on `apply()`. If you see duplicate injections in the log, restart the app
 `discovery.mjs` resolves the hub and remembers it:
 
 ```
-memo (<dataDir>/hub.json) → url → urls[] → /24 sweep of local interfaces
+url → memo (<dataDir>/hub.json) → urls[] → /24 sweep of local interfaces
 ```
+
+What the user configured comes first. The memo once went first, on the reasoning
+that it records the last address that answered; the effect was that a stale address
+which happened to answer — `172.22.0.1`, a vEthernet adapter that only exists while
+a VM runs — pinned the bridge there and the configured `127.0.0.1` was never tried
+again. The memo is a hint for hosts that configured nothing.
 
 `probeHub` requires `GET /health` to answer `ok: true` **and** a `members` array,
 so a random HTTP server on port 38410 is not mistaken for a hub. Sweeps are

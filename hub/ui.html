@@ -52,6 +52,32 @@
   #gate input{width:100%;padding:10px;border-radius:8px;border:1px solid var(--line);
               background:#0d0f14;color:var(--txt);font:inherit;margin:10px 0}
   code{background:#0d0f14;padding:1px 5px;border-radius:4px;font-size:12px}
+
+  /* 成员面板：覆盖在右侧，不打断聊天滚动位置 */
+  #members{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;
+           justify-content:flex-end;z-index:20}
+  #members[hidden]{display:none}
+  .sheet{width:min(460px,100%);height:100%;background:var(--panel);
+         border-left:1px solid var(--line);padding:16px;overflow-y:auto;
+         display:flex;flex-direction:column;gap:12px}
+  .sheet h2{font-size:14px;margin:0;display:flex;align-items:center;gap:8px}
+  .sheet h2 button{margin-left:auto;padding:4px 10px}
+  .sheet h3{font-size:12px;margin:8px 0 0;color:var(--dim);font-weight:600;
+            letter-spacing:.04em;text-transform:uppercase}
+  #memberList{display:flex;flex-direction:column;gap:6px}
+  .mrow{display:flex;align-items:center;gap:8px;padding:7px 9px;
+        border:1px solid var(--line);border-radius:8px;background:#0d0f14}
+  .mrow .nm{font-weight:600;font-size:13px}
+  .mrow .sub{color:var(--dim);font-size:11px;margin-left:auto;text-align:right;
+             max-width:58%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mrow .del{padding:3px 8px;font-size:12px;border-color:#4a2b31;color:#ff9aa7}
+  .mrow.base .nm{color:var(--dim)}
+  .mrow .tag{font-size:10px;color:var(--dim);border:1px solid var(--line);
+             border-radius:999px;padding:1px 6px}
+  #seatName{width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--line);
+            background:#0d0f14;color:var(--txt);font:inherit;outline:none}
+  #sessionPick{width:100%}
+  .muted{color:var(--dim);font-size:11px;margin:0}
 </style>
 </head>
 <body>
@@ -60,10 +86,25 @@
   <h1>dsh-room</h1>
   <span class="stat"><span id="live" class="dot"></span><span id="stat">连接中…</span></span>
   <span class="spacer"></span>
+  <button id="membersBtn" title="看看谁在房间里，把某个会话加进来">成员 <span id="memberCount"></span></button>
   <span class="stat" id="limits"></span>
 </header>
 
 <div id="log"></div>
+
+<div id="members" hidden>
+  <div class="sheet">
+    <h2>房间成员 <button id="membersClose">关闭</button></h2>
+    <p class="muted">勾进来的会话会收到发给它的消息，回话用 room_say。</p>
+    <div id="memberList"></div>
+
+    <h3>加一个会话</h3>
+    <select id="sessionPick"></select>
+    <input id="seatName" placeholder="成员名（留空就用会话标题）" maxlength="40">
+    <button class="send" id="seatAdd">加入房间</button>
+    <p class="muted" id="seatHint"></p>
+  </div>
+</div>
 
 <footer id="composer" hidden>
   <div class="row">
@@ -116,6 +157,13 @@ const picLabel = document.getElementById('picLabel');
 const cursorEl = document.getElementById('cursorInfo');
 const gateEl = document.getElementById('gate');
 const composerEl = document.getElementById('composer');
+const membersEl = document.getElementById('members');
+const memberListEl = document.getElementById('memberList');
+const memberCountEl = document.getElementById('memberCount');
+const sessionPickEl = document.getElementById('sessionPick');
+const seatNameEl = document.getElementById('seatName');
+const seatAddEl = document.getElementById('seatAdd');
+const seatHintEl = document.getElementById('seatHint');
 
 let token = new URLSearchParams(location.search).get('token') || localStorage.getItem('room.token') || '';
 // 游标只活在内存里：刷新 = 从头回放全部历史。
@@ -253,6 +301,151 @@ function fillTargets(members) {
   }
   if (keep && want.includes(keep)) toEl.value = keep;
 }
+
+// ---------- 成员面板 ----------
+//
+// 成员有两种，面板里必须让人一眼看出区别：
+//   · 静态成员（user / phone / pc …）来自 config.json，这里只能看不能删——
+//     给个删除按钮然后报错"这是配置里的"是最糟糕的做法。
+//   · 席位是从这里加进来的会话，随时可以踢掉。
+let memberState = null;
+
+function renderMembers(state) {
+  memberState = state;
+  const seats = new Map((state?.seats || []).map((s) => [s.member, s]));
+  const list = state?.members || [];
+  memberCountEl.textContent = list.length ? String(list.length) : '';
+  memberListEl.textContent = '';
+  for (const name of list) {
+    const seat = seats.get(name);
+    const row = document.createElement('div');
+    row.className = seat ? 'mrow' : 'mrow base';
+
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = name;
+    nm.style.color = colorFor(name);
+    row.appendChild(nm);
+
+    if (!seat) {
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = '配置';
+      row.appendChild(tag);
+    }
+
+    const sub = document.createElement('span');
+    sub.className = 'sub';
+    sub.textContent = seat ? (seat.title || seat.id) : 'config.json';
+    sub.title = seat ? `${seat.id}\n${seat.cwd || ''}` : '来自 config.json 的 members';
+    row.appendChild(sub);
+
+    if (seat) {
+      const del = document.createElement('button');
+      del.className = 'del';
+      del.textContent = '移出';
+      del.onclick = () => removeSeat(name);
+      row.appendChild(del);
+    }
+    memberListEl.appendChild(row);
+  }
+  if (!list.length) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = '（还没有成员）';
+    memberListEl.appendChild(p);
+  }
+}
+
+async function loadSessions() {
+  sessionPickEl.textContent = '';
+  const loading = document.createElement('option');
+  loading.textContent = '正在读取会话列表…';
+  sessionPickEl.appendChild(loading);
+  sessionPickEl.disabled = true;
+  try {
+    const d = await api('/sessions?limit=80');
+    sessionPickEl.textContent = '';
+    const rows = d.sessions || [];
+    if (!rows.length) {
+      const empty = document.createElement('option');
+      empty.textContent = d.error || '（没有可加的会话）';
+      sessionPickEl.appendChild(empty);
+      return;
+    }
+    for (const s of rows) {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.disabled = Boolean(s.taken);
+      const when = s.modified ? new Date(s.modified).toLocaleDateString() : '';
+      const title = (s.title || s.id).slice(0, 46);
+      opt.textContent = `${s.taken ? '✓ ' : ''}${title} · ${s.messages}条 · ${when}`;
+      if (s.cwd) opt.title = s.cwd;
+      sessionPickEl.appendChild(opt);
+    }
+    sessionPickEl.disabled = false;
+    const firstFree = rows.find((s) => !s.taken);
+    if (firstFree) sessionPickEl.value = firstFree.id;
+  } catch (e) {
+    sessionPickEl.textContent = '';
+    const bad = document.createElement('option');
+    bad.textContent = `读取失败：${e.message}`;
+    sessionPickEl.appendChild(bad);
+  }
+}
+
+async function openMembers() {
+  membersEl.hidden = false;
+  seatHintEl.textContent = '';
+  seatNameEl.value = '';
+  try {
+    renderMembers(await api('/state'));
+  } catch (e) {
+    seatHintEl.textContent = `读成员失败：${e.message}`;
+  }
+  void loadSessions();
+}
+
+function closeMembers() {
+  membersEl.hidden = true;
+}
+
+async function addSeat() {
+  const id = sessionPickEl.value;
+  if (!id) { seatHintEl.textContent = '先选一个会话'; return; }
+  seatAddEl.disabled = true;
+  seatHintEl.textContent = '正在加入…';
+  try {
+    const body = { id };
+    const want = seatNameEl.value.trim();
+    if (want) body.member = want;
+    await api('/seats', { method: 'POST', body: JSON.stringify(body) });
+    seatHintEl.textContent = '';
+    seatNameEl.value = '';
+    renderMembers(await api('/state'));
+    await loadSessions();
+  } catch (e) {
+    seatHintEl.textContent = e.message;
+  } finally {
+    seatAddEl.disabled = false;
+  }
+}
+
+async function removeSeat(name) {
+  if (!confirm(`把「${name}」移出房间？`)) return;
+  try {
+    await api('/seats/' + encodeURIComponent(name), { method: 'DELETE' });
+    renderMembers(await api('/state'));
+    await loadSessions();
+  } catch (e) {
+    seatHintEl.textContent = e.message;
+  }
+}
+
+document.getElementById('membersBtn').onclick = () => openMembers();
+document.getElementById('membersClose').onclick = () => closeMembers();
+membersEl.onclick = (e) => { if (e.target === membersEl) closeMembers(); };
+seatAddEl.onclick = () => addSeat();
 
 async function uploadOne(file) {
   const r = await fetch(q('/upload?name=' + encodeURIComponent(file.name)), {

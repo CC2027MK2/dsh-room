@@ -370,7 +370,11 @@ export function apply (ctx, config = {}) {
   const hubPort = Number(config.hubPort) || 38410;
   const token = readToken(config);
   const pollMs = Math.max(500, Number(config.pollMs) || DEFAULT_POLL_MS);
-  const minGapMs = Math.max(0, Number(config.minGapMs) || DEFAULT_MIN_GAP_MS);
+  // `Number(x) || DEFAULT` would turn an explicit 0 into 4000 — a test asking for
+  // "no gap" would be silently throttled, and that is exactly the sort of thing
+  // that makes a test pass for the wrong reason.
+  const gapSetting = Number(config.minGapMs);
+  const minGapMs = Number.isFinite(gapSetting) ? Math.max(0, gapSetting) : DEFAULT_MIN_GAP_MS;
   const onlyAddressed = Boolean(config.onlyWhenAddressed);
   const cursorPath = path.join(dataDir, 'cursor.json');
 
@@ -643,9 +647,171 @@ export function apply (ctx, config = {}) {
   if (typeof timer.unref === 'function') timer.unref();
   void tick();
 
+  /* ---------- 席位（从网页加进来的会话） ----------
+   *
+   * 上面那条 tick 只服务 config.json 里钉死的一个 member。席位是用户随手加的，
+   * 数量不定、随时增删，所以走独立的一条路：
+   *
+   *   · 每 5 秒向 hub 要一次 /seats，位置变了就跟着变；
+   *   · 每个席位各自的读游标存在 seats-cursor.json，桥重启不会重放历史；
+   *   · 第一次见到某个席位时从"房间当前头"开始，而不是从 0 开始 —— 否则
+   *     刚加进来就会被几百条旧的开放消息淹没，这正是当初调度会被淹的心机理。
+   *
+   * 只有 manageSeats: true 的桥管这件事。同一个 app 里挂两个桥时，另一个桥
+   * 若也管，同一条消息就会被唤醒两次，两个会话抢着用同一个名字回话。
+   */
+  const manageSeats = Boolean(config.manageSeats);
+  const seatCursorPath = path.join(dataDir, 'seats-cursor.json');
+  let seatCursors = {};
+  try {
+    const saved = JSON.parse(fs.readFileSync(seatCursorPath, 'utf8'));
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) seatCursors = saved;
+  } catch { /* first run */ }
+
+  const saveSeatCursors = () => {
+    try {
+      fs.writeFileSync(seatCursorPath, JSON.stringify(seatCursors, null, 2));
+    } catch (error) {
+      log(`seat cursor save failed: ${error.message}`);
+    }
+  };
+
+  let seatBusy = false;
+  let seatCacheAt = 0;
+  let hubSeq = 0;
+  const seatAgentCache = new Map();   // sessionId -> agent
+
+  // 席位的会话通常不是从桥这个窗口开着的，所以 agents.get() 命不中。resume
+  // 是 DSH 里合法且已有的动作（钉住会话的桥也是这么做的），失败才记一条。
+  const agentForSeat = async (sessionId, name) => {
+    const agents = ctx.get('agents');
+    if (!agents) return null;
+    const cached = seatAgentCache.get(sessionId);
+    if (cached && cached.session?.id === sessionId) return cached;
+    const live = agents.get(sessionId);
+    if (live) { seatAgentCache.set(sessionId, live); return live; }
+    try {
+      const resumed = await agents.resume({ resumeSessionId: sessionId });
+      if (resumed) {
+        seatAgentCache.set(sessionId, resumed);
+        log(`seat ${name}: resumed ${sessionId}`);
+        return resumed;
+      }
+    } catch (error) {
+      log(`seat ${name}: resume ${sessionId} failed: ${error.message}`);
+    }
+    return null;
+  };
+
+  const injectSeat = async (agent, m, name) => {
+    const now = Date.now();
+    if (now - lastInjectAt < minGapMs) {
+      // 同一个 bot 刚说过话，下一句缓一下——不然一次连发会把会话刷成瀑布。
+      return false;
+    }
+    const pics = Array.isArray(m.files) && m.files.length
+      ? '\n' + m.files.map((f) => `    [图片] ${f.name} · ${f.mime} · ${f.file} · sha256:${String(f.sha256 || '').slice(0, 12)}`).join('\n')
+      : '';
+    const text = [
+      `[room ${name}] 群里有人点了你：`,
+      '',
+      `${m.from} (seq ${m.seq}, msg ${m.msg}): ${m.text}${pics}`,
+      '',
+      '回复用 room_say({text, reply:"' + m.msg + '"})。',
+    ].join('\n');
+    const message = await buildUserMessage(text, log);
+    try {
+      agent.followup(message);
+      lastInjectAt = Date.now();
+      log(`seat ${name}: injected seq ${m.seq} into ${agent.session?.id ?? agent.id ?? '?'}`);
+      return true;
+    } catch (error) {
+      log(`seat ${name}: inject failed: ${error.message}`);
+      return false;
+    }
+  };
+
+  const seatPump = async (seat) => {
+    const name = seat.member;
+    if (typeof seatCursors[name] !== 'number') {
+      seatCursors[name] = hubSeq;
+      log(`seat ${name}: starting at seq=${hubSeq} (no backlog replay)`);
+    }
+    const since = seatCursors[name];
+    const body = await askNext(base, token, name, since, log);
+    const next = Number(body?.cursor);
+    if (!body || !body.speak || !body.message) {
+      if (Number.isFinite(next) && next > since) seatCursors[name] = next;
+      return;
+    }
+    const m = body.message;
+    if ((m.kind || 'chat') !== 'chat') { seatCursors[name] = m.seq; return; }
+    // A seat is woken by a name, not by a mood. Open messages ("whoever is free
+    // take this") would otherwise wake every seat at once: 34% of the live room
+    // is open, and each wake-up is a real conversation burning tokens. The
+    // standing members still answer open messages; seats only answer their name.
+    if (!Array.isArray(m.to) || !m.to.includes(name)) { seatCursors[name] = m.seq; return; }
+
+    const agent = await agentForSeat(seat.id, name);
+    if (!agent) {
+      seatCursors[name] = m.seq;   // 免得同一条被反复尝试、日志刷屏
+      return;
+    }
+    if (await injectSeat(agent, m, name)) seatCursors[name] = m.seq;
+  };
+
+  const seatTick = async () => {
+    if (!manageSeats || stopped || seatBusy) return;
+    seatBusy = true;
+    try {
+      await ready;
+      if (Date.now() - seatCacheAt < 5000) return;
+      seatCacheAt = Date.now();
+
+      const headers = token ? { authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`${base}/seats`, { headers, signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return;
+      const { seats } = await res.json();
+      if (!Array.isArray(seats)) return;
+
+      if (!hubSeq) {
+        try {
+          const h = await fetch(`${base}/health`, { signal: AbortSignal.timeout(3000) });
+          hubSeq = Number((await h.json()).seq) || 0;
+        } catch { /* 下一轮再试 */ }
+      }
+
+      const alive = new Set(seats.map((s) => s.member));
+      for (const name of Object.keys(seatCursors)) {
+        if (!alive.has(name)) {
+          delete seatCursors[name];
+          log(`seat ${name}: gone from the room`);
+        }
+      }
+      for (const seat of seats) await seatPump(seat);
+      saveSeatCursors();
+    } catch (error) {
+      // hub 可能刚重启。主 tick 已经在报连不上了，这里不必再刷一遍。
+      if (!/fetch failed|ECONN|aborted/i.test(error.message)) log(`seat tick failed: ${error.message}`);
+    } finally {
+      seatBusy = false;
+    }
+  };
+
+  if (manageSeats) {
+    const seatTimer = setInterval(() => { void seatTick(); }, Math.max(1000, pollMs * 2));
+    if (typeof seatTimer.unref === 'function') seatTimer.unref();
+    void seatTick();
+    log('managing seats: conversations added from the web UI will be woken here');
+  }
+
   ctx.on('dispose', () => {
     stopThis();
     if (globalThis[stateKey] === stopThis) delete globalThis[stateKey];
     log('disposed');
   });
+
+  // Handing the stop function back is what lets a test start a bridge, assert on
+  // it and shut it down in the same process. The host ignores this value.
+  return stopThis;
 }

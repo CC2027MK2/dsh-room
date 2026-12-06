@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { listSessions } from './sessions.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.ROOM_DATA || path.join(HERE, 'data');
@@ -39,7 +40,6 @@ const CFG = {
   host: String(pick(process.env.ROOM_HOST, 'host', '0.0.0.0')),
   maxHops: Number(pick(process.env.ROOM_MAX_HOPS, 'maxHops', 6)),
   maxPerMinute: Number(pick(process.env.ROOM_RATE, 'maxPerMinute', 12)),
-  members: memberList(pick(process.env.ROOM_MEMBERS, 'members', 'user,phone,pc')),
 };
 
 const TOKEN = process.env.ROOM_TOKEN || FILE_CFG.token || (() => {
@@ -68,12 +68,67 @@ const recent = new Map();   // from -> [timestamp]
   }
 })();
 
-const memberSet = new Set(CFG.members);
+// 成员分两类，不该混在一起管：
+//
+//   · 静态成员（user / phone / pc …）是"人或者一台设备"，谁说话由它自己决定，
+//     写在 config.json 里，改它意味着改配置、重启 hub —— 这是对的做法。
+//   · 席位（seat）是一个具体的 DSH 会话，用户可以在网页下拉框里随时挑一个加进
+//     来，也可以随时踢掉。逼人为了加一个会话去编辑 JSON 再重启，是把配置的
+//     仪式感强加给了本该点两下就完成的事。
+//
+// 两者合并成一张成员表对外（/health、/state、@点名都看这张表），但只有席位会
+// 被写进 seats.json，静态成员永远来自 config.json。
+const BASE_MEMBERS = memberList(pick(process.env.ROOM_MEMBERS, 'members', 'user,phone,pc'));
+const SEATS_PATH = path.join(DATA_DIR, 'seats.json');
 
+function readSeats() {
+  try {
+    let s = fs.readFileSync(SEATS_PATH, 'utf8');
+    if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+    const j = JSON.parse(s);
+    if (!Array.isArray(j)) return [];
+    // A seat without a session id can never be woken; keeping it would show a
+    // member in the picker that silently never answers.
+    return j.filter((x) => x && typeof x.member === 'string' && typeof x.id === 'string');
+  } catch { return []; }
+}
+
+function writeSeats(list) {
+  try {
+    fs.writeFileSync(SEATS_PATH, `${JSON.stringify(list, null, 2)}\n`, 'utf8');
+    return true;
+  } catch { return false; }
+}
+
+let seats = readSeats();
+// 会话列表的缓存：扫描要 3 秒多，而用户点下拉框时才需要它。
+let sessionsCache = null;
+
+// 静态成员在前、席位在后，去重保序 —— 表格里 user 永远排第一行。
+const members = () => [...new Set([...BASE_MEMBERS, ...seats.map((s) => s.member)])];
+
+let memberSet = new Set(members());
 // 成员名是给人起的，不该要求记住大小写：'MOD_UI' 和 'Mod_UI' 是同一个人。
 // 一律映射到成员表里的 canonical 写法，输出时用 canonical。
-const memberByLower = new Map(CFG.members.map((m) => [String(m).toLowerCase(), String(m)]));
+let memberByLower = new Map(members().map((m) => [String(m).toLowerCase(), String(m)]));
+
+function refreshMembers() {
+  const list = members();
+  memberSet = new Set(list);
+  memberByLower = new Map(list.map((m) => [String(m).toLowerCase(), String(m)]));
+  return list;
+}
+
 const canon = (name) => memberByLower.get(String(name || '').trim().toLowerCase()) || null;
+
+// 席位对外只暴露「名字 + 会话」，不把 sessionId 之外的内部字段漏给浏览器。
+const publicSeat = (s) => ({
+  member: s.member,
+  id: s.id,
+  title: s.title || '',
+  cwd: s.cwd || '',
+  addedAt: s.addedAt || '',
+});
 
 // 正文里的 @点名：成员名可以带中文、连字符、下划线（'调度'、'mod-api'、'Mod_UI'）。
 // 旧版正则只认 [A-Za-z0-9_-]，中文名 @ 了等于没 @——消息退化成开放消息，
@@ -92,7 +147,7 @@ const CONTINUES_NAME = /[\p{Script=Latin}\p{N}_-]/u;
 // 从左到右扫 '@'，每个 '@' 处取**最长**的成员名。这样一条规则的三种情形都自然成立：
 // 长名优先、短名不吃长名、两个点名紧挨着（'@pc2@pc'）也能都认出来。
 function namesInText(text, self) {
-  const names = CFG.members.filter((n) => n !== self);
+  const names = members().filter((n) => n !== self);
   const hit = new Set();
   let i = 0;
   let mentionEnd = -1;   // 上一个被认出点名的结束位置
@@ -376,7 +431,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
     if (url.pathname === '/health') {
-      return json(res, 200, { ok: true, seq, members: CFG.members, auth: Boolean(TOKEN), maxFileBytes: MAX_FILE_BYTES });
+      return json(res, 200, { ok: true, seq, members: members(), auth: Boolean(TOKEN), maxFileBytes: MAX_FILE_BYTES });
     }
 
     // 静态 UI：不鉴权，页面自己收 token
@@ -494,13 +549,111 @@ const server = http.createServer(async (req, res) => {
       for (const m of messages) counts[m.from] = (counts[m.from] || 0) + 1;
       return json(res, 200, {
         seq,
-        members: CFG.members,
+        members: members(),
+        baseMembers: BASE_MEMBERS,
+        seats: seats.map(publicSeat),
         limits: { maxHops: CFG.maxHops, maxPerMinute: CFG.maxPerMinute },
         lastSpeaker: lastSpeaker(),
         counts,
         openClaims: [...claims.entries()].map(([s, who]) => ({ seq: s, member: who })),
         tail: messages.slice(-10),
       });
+    }
+
+    /* 可选的会话：网页"加成员"下拉框的数据源 */
+    if (req.method === 'GET' && url.pathname === '/sessions') {
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 60, 1), 300);
+      const fresh = url.searchParams.get('refresh') === '1';
+      const now = Date.now();
+      // 扫 159 个会话目录要 3 秒多，而这是用户点开下拉框时才会发生的事。
+      // 缓存一分钟：够快到像本地操作，又不至于让刚建的会话永远不出现。
+      if (fresh || !sessionsCache || now - sessionsCache.at > 60_000) {
+        sessionsCache = { at: now, payload: listSessions({ limit }) };
+      }
+      const taken = new Set(seats.map((s) => s.id));
+      const payload = {
+        ...sessionsCache.payload,
+        sessions: (sessionsCache.payload.sessions || []).map((s) => ({
+          ...s,
+          seatedAs: seats.find((x) => x.id === s.id)?.member || null,
+          taken: taken.has(s.id),
+        })),
+      };
+      return json(res, 200, payload);
+    }
+
+    /* 席位：加 / 删 / 查 */
+    if (req.method === 'GET' && url.pathname === '/seats') {
+      return json(res, 200, { seats: seats.map(publicSeat), members: members() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/seats') {
+      const body = await readBody(req);
+      const sessionId = String(body.id || body.sessionId || '').trim();
+      if (!sessionId) throw new HttpError(400, 'missing session id');
+
+      // 名字不给就 politely 取会话标题，再退化成 id 尾段 —— 用户会看到这个
+      // 名字出现在每条消息前面，一个可读的名字比一串 uuid 有用得多。
+      // 缓存可能是空的：网页是先 GET /sessions 再 POST /seats，但直接调接口
+      // 的人没这一步。以前只有缓存命中时才找标题，于是同一件事走两条路会得到
+      // 两个名字（标题 vs uuid 尾段），这里补一次扫描。
+      let listed = (sessionsCache?.payload?.sessions || []).find((s) => s.id === sessionId);
+      if (!listed) {
+        sessionsCache = { at: Date.now(), payload: listSessions({ limit: 200 }) };
+        listed = sessionsCache.payload.sessions.find((s) => s.id === sessionId);
+      }
+      let want = String(body.member || '').trim();
+      if (!want && listed) want = listed.title;
+      if (!want) want = sessionId.slice(-8);
+      // 成员名会进正文的 @点名语法和日志行，去掉不可见字符和 '@'。
+      want = want.replace(/[@\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+      if (!want) throw new HttpError(400, 'member name is empty');
+
+      if (/^(user|system)$/i.test(want)) {
+        throw new HttpError(409, `"${want}" is reserved`);
+      }
+      const owner = canon(want);
+      if (owner) {
+        const seated = seats.find((s) => s.member === owner);
+        // Same session, same name: the user clicked add twice. Say so instead of
+        // growing a second row that points at the same conversation.
+        if (seated && seated.id === sessionId) {
+          return json(res, 200, { ok: true, unchanged: true, seat: publicSeat(seated), members: members() });
+        }
+        throw new HttpError(409, `member name already taken: ${owner}`);
+      }
+      const existing = seats.find((s) => s.id === sessionId);
+      if (existing) {
+        throw new HttpError(409, `${sessionId} is already in the room as ${existing.member}`);
+      }
+
+      const seat = {
+        member: want,
+        id: sessionId,
+        title: listed?.title || '',
+        cwd: listed?.cwd || '',
+        addedAt: new Date().toISOString(),
+      };
+      const next = [...seats, seat];
+      if (!writeSeats(next)) throw new HttpError(500, `cannot write ${SEATS_PATH}`);
+      seats = next;
+      refreshMembers();
+      console.log(`[room] seat added: ${seat.member} → ${seat.id}`);
+      return json(res, 201, { ok: true, seat: publicSeat(seat), members: members() });
+    }
+
+    if (req.method === 'DELETE' && url.pathname.startsWith('/seats/')) {
+      const who = canon(decodeURIComponent(url.pathname.slice('/seats/'.length)));
+      if (!who) throw new HttpError(404, 'no such seat');
+      const next = seats.filter((s) => s.member !== who);
+      if (next.length === seats.length) {
+        throw new HttpError(400, `${who} is a configured member, not a seat — edit config.json to remove it`);
+      }
+      if (!writeSeats(next)) throw new HttpError(500, `cannot write ${SEATS_PATH}`);
+      seats = next;
+      refreshMembers();
+      console.log(`[room] seat removed: ${who}`);
+      return json(res, 200, { ok: true, members: members() });
     }
 
     /* SSE 实时流 */
@@ -526,7 +679,8 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(CFG.port, CFG.host, () => {
   const auth = TOKEN ? 'token 已启用' : '⚠ 无 token（仅建议本机/可信内网）';
-  console.log(`[room] http://${CFG.host}:${CFG.port}  members=${CFG.members.join(',')}`);
+  console.log(`[room] http://${CFG.host}:${CFG.port}  members=${members().join(',')}`);
+  if (seats.length) console.log(`[room] seats: ${seats.map((s) => `${s.member}→${s.id}`).join(', ')}`);
   console.log(`[room] 日志 ${LOG_PATH}  seq=${seq}  ${auth}`);
   console.log(`[room] 防回环 maxHops=${CFG.maxHops} rate=${CFG.maxPerMinute}/min`);
 });

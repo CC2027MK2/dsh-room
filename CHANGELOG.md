@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.1.9 — 2026-12-06
+
+### Added
+
+- **Seats: add a conversation to the room from the browser.** The room used to be
+  defined entirely in `config.json` — adding a member meant editing a file, finding
+  a session id and reloading a bundle. The web UI now has a **成员** panel: it lists
+  every non-archived session on this machine (title, message count, when it was last
+  written), you pick one, give it a name or accept the title, and it is in the room.
+  It can be removed again from the same panel.
+  - `GET /sessions` lists persisted sessions; archived ones are filtered out using
+    `~/.dsh/storages/workspace.json` → `global.archivedSessionIds`, which is the only
+    place DSH records archive state (the session files themselves carry no marker).
+  - `GET /seats`, `POST /seats` (`{id, member?}`), `DELETE /seats/:member` manage the
+    seats. They live in `data/seats.json` next to the transcript, not in `config.json`,
+    so the configured members stay configured and seats stay ephemeral.
+  - A bridge started with `manageSeats: true` polls the seat list and wakes each
+    seat's conversation with `agents.resume`. Waking a seat the human never named
+    would cost real tokens, so a seat is woken by its name only — open messages go
+    to the standing members, never to seats.
+
+### Fixed
+
+- **Discovery preferred the memo over the configured URL.** The memo records the
+  last address that answered, which on this machine was `172.22.0.1` — a vEthernet
+  adapter that exists only while a VM runs. It answered, so the memo won and the
+  configured `http://127.0.0.1:38410` was never consulted again; the bridge log said
+  `hub resolved: http://172.22.0.1:38410 (via memo)` and the address stayed pinned
+  there. Configuration now outranks the memo; the memo is a hint for hosts that
+  configured nothing.
+- `POST /seats` named a seat after its session title only when the session list was
+  already cached, so calling the endpoint without first loading the picker named the
+  seat after the last 8 characters of its id. It now scans once when the cache is
+  empty, which also keeps the browser path and the API path naming a seat the same.
+- `minGapMs: 0` was turned into the 4000 ms default by `Number(x) || default`, so a
+  caller asking for no gap was silently throttled.
+- `hub/server.mjs` now imports `./sessions.mjs`. A deployment that copied only
+  `server.mjs` (as this machine's profile directory did) gets
+  `ERR_MODULE_NOT_FOUND` and reads as "the hub never started".
+
+### Docs
+
+- README: a **Seats** section covering the panel, the wake-up rule and why open
+  messages skip seats.
+- `docs/BRIDGE.md`: `manageSeats`, and the fact that a seat is woken by name only.
+
 ## 0.1.8 — 2026-12-06
 
 ### Added

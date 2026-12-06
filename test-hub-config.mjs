@@ -54,6 +54,10 @@ async function boot({ config, env }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hub-config-'));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hub-config-data-'));
   fs.copyFileSync(SERVER, path.join(dir, 'server.mjs'));
+// server.mjs imports ./sessions.mjs (the seat picker). A copy of the hub without
+// its neighbour dies with ERR_MODULE_NOT_FOUND before it ever binds a port — and
+// the symptom reads as "the hub never started", which is why this line matters.
+fs.copyFileSync(path.join(HERE, 'hub', 'sessions.mjs'), path.join(dir, 'sessions.mjs'));
   if (config) fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(config));
   // Poll wherever the hub should actually bind: ROOM_PORT wins over config.json,
   // which is the whole point of the second block below.

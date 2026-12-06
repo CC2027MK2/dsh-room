@@ -15,7 +15,7 @@ jobs:
       - name: Syntax check every module
         run: |
           set -e
-          for f in index.js discovery.mjs smoke.mjs test-kind.mjs test-hub-config.mjs hub/*.mjs mcp/*.mjs; do
+          for f in index.js discovery.mjs smoke.mjs test-kind.mjs test-hub-config.mjs test-seats.mjs test-seat-wake.mjs hub/*.mjs mcp/*.mjs tools/*.mjs; do
             node --check "$f"
           done
       - name: Smoke test the hub
@@ -24,3 +24,7 @@ jobs:
         run: node test-kind.mjs
       - name: Hub settings from config.json
         run: node test-hub-config.mjs
+      - name: Seats
+        run: node test-seats.mjs
+      - name: Seat wake-up
+        run: node test-seat-wake.mjs
